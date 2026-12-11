@@ -14,6 +14,9 @@ import javax.crypto.spec.GCMParameterSpec
 
 const val HOME_URL = "https://sviewer.jp/"
 
+/** progress.js と通信を許すオリジン */
+val SVIEWER_ORIGINS = setOf("https://sviewer.jp", "https://*.sviewer.jp")
+
 /** 端末内だけの設定（同期しない）。 */
 class AppPrefs(context: Context) {
     private val sp = context.getSharedPreferences("local", Context.MODE_PRIVATE)
@@ -37,6 +40,11 @@ class AppPrefs(context: Context) {
     var lastAutoLoginAt: Long
         get() = sp.getLong("lastAutoLoginAt", 0)
         set(v) = sp.edit().putLong("lastAutoLoginAt", v).apply()
+
+    /** ログイン画面で「Googleでログイン」を自動で押す（既定ON） */
+    var googleAutoLogin: Boolean
+        get() = sp.getBoolean("googleAutoLogin", true)
+        set(v) = sp.edit().putBoolean("googleAutoLogin", v).apply()
 
     var appLock: Boolean
         get() = sp.getBoolean("appLock", false)
@@ -205,6 +213,20 @@ object Injector {
             })();
         """.trimIndent()
     }
+
+    /**
+     * ログイン画面の「Googleでログイン／Continue with Google」を押す。
+     * Google 側のログイン状態（WebView に保存されている）が生きていれば、そのまま本棚まで戻れる。
+     * Google のページ自体には何も入力しない。
+     */
+    const val GOOGLE_CLICK_SCRIPT =
+        "(function(){try{var els=document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button]');" +
+            "for(var i=0;i<els.length;i++){var e=els[i];" +
+            "var t=(e.innerText||e.value||e.getAttribute('aria-label')||e.title||'').trim();" +
+            "if(!t){var im=e.querySelector('img[alt]');if(im)t=im.alt;}" +
+            "if(/google/i.test(t)&&/ログイン|サインイン|sign ?in|log ?in|continue|続行|連携/i.test(t)){" +
+            "var r=e.getBoundingClientRect();if(r.width>0&&r.height>0){e.click();return 'clicked';}}}" +
+            "return 'none';}catch(e){return 'err'}})()"
 
     /** ブックマーク名の候補用に、画面上の見出しっぽい文字列を拾う（読み取るのはUIの文字だけ） */
     const val PAGE_INFO_SCRIPT =

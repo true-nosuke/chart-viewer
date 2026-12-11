@@ -2,6 +2,8 @@ package jp.nosuke.chartviewer
 
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
@@ -46,6 +48,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -58,6 +64,8 @@ class MainActivity : AppCompatActivity() {
     private inner class Tab(val state: TabState, val chip: TextView) {
         lateinit var web: WebView
         var loaded = false
+        /** このタブ内で progress.js が動いているフレームへの返信口 */
+        val proxies = mutableListOf<JavaScriptReplyProxy>()
     }
 
     private lateinit var store: Store
@@ -68,8 +76,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var root: LinearLayout
     private lateinit var tabStrip: LinearLayout
     private lateinit var tabScroll: HorizontalScrollView
-    private lateinit var drawBarScroll: HorizontalScrollView
+    private lateinit var addTabChip: TextView
+    private lateinit var backButton: TextView
+    private lateinit var forwardButton: TextView
     private lateinit var penButton: TextView
+    private lateinit var pinButton: TextView
+    private lateinit var drawBarScroll: HorizontalScrollView
+    private lateinit var pinBar: LinearLayout
     private lateinit var loadingBar: ProgressBar
     private lateinit var webContainer: FrameLayout
     private lateinit var drawing: DrawingView
@@ -83,6 +96,11 @@ class MainActivity : AppCompatActivity() {
     private var suppressLockOnce = false
     private var lastPullAt = 0L
     private var lastSyncMessage = ""
+    private var pinMode = false
+    private var lastPinMaterial = ""
+    private var lastPinNumber = ""
+    private var dumpResults: JSONArray? = null
+    private val progressJs by lazy { assets.open("progress.js").bufferedReader().use { it.readText() } }
 
     private val toolbarColor = 0xFF1E4FA3.toInt()
 
@@ -113,6 +131,7 @@ class MainActivity : AppCompatActivity() {
         sync.onMerged = { changed ->
             if ("settings" in changed) applySettings()
             if ("ink" in changed) loadInkForCurrent()
+            if ("problems" in changed || "pins" in changed) broadcastProgress()
         }
         sync.register()
 
@@ -139,7 +158,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        tabs.getOrNull(current)?.web?.onResume()
+        tabs.forEach { it.web.onResume() }
         val now = System.currentTimeMillis()
         if (sync.enabled && now - lastPullAt > 60_000) {
             lastPullAt = now
@@ -171,6 +190,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleBack() {
         if (drawing.editing) { setEditing(false); return }
+        if (pinMode) { setPinMode(false); return }
         val w = tabs.getOrNull(current)?.web
         if (w != null && w.canGoBack()) w.goBack() else finish()
     }
@@ -182,29 +202,65 @@ class MainActivity : AppCompatActivity() {
     private fun buildUi() {
         root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // ---- ツールバー ----
-        val toolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(toolbarColor)
-        }
+        // ---- タブ列 ----
         tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(4.dp(), 0, 4.dp(), 0)
         }
+        addTabChip = TextView(this).apply {
+            text = "＋"
+            contentDescription = "新しいタブ"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(12.dp(), 2.dp(), 12.dp(), 2.dp())
+            setBackgroundResource(selectableBg())
+            setOnClickListener { newTab(HOME_URL, select = true, title = "本棚") }
+        }
+        tabStrip.addView(addTabChip)
         tabScroll.addView(tabStrip)
-        toolbar.addView(tabScroll, LinearLayout.LayoutParams(0, 48.dp(), 1f))
-        toolbar.addView(toolButton("＋", "新しいタブ") { newTab(HOME_URL, select = true) })
-        toolbar.addView(toolButton("☆", "ブックマークに追加") { addBookmarkDialog() })
-        toolbar.addView(toolButton("≡", "ブックマーク一覧") { bookmarkListDialog() })
+
+        // ---- ボタン列 ----
+        backButton = toolButton("←", "戻る") { tabs.getOrNull(current)?.web?.let { if (it.canGoBack()) it.goBack() } }
+        forwardButton = toolButton("→", "進む") { tabs.getOrNull(current)?.web?.let { if (it.canGoForward()) it.goForward() } }
         penButton = toolButton("✎", "書き込み") { setEditing(!drawing.editing) }
-        toolbar.addView(penButton)
+        pinButton = toolButton("◎", "進捗ボタンを置く") { setPinMode(!pinMode) }
         val more = toolButton("⋮", "メニュー") {}
         more.setOnClickListener { showMenu(it) }
-        toolbar.addView(more)
-        root.addView(toolbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val actions = listOf(
+            toolButton("☆", "ブックマークに追加") { addBookmarkDialog() },
+            toolButton("≡", "ブックマーク一覧") { bookmarkListDialog() },
+            pinButton, penButton, more,
+        )
+
+        // 幅が狭い端末（スマホ縦）はタブ列とボタン列を2段にする
+        val narrow = resources.configuration.screenWidthDp < 600
+        if (narrow) {
+            val row1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(toolbarColor)
+            }
+            row1.addView(tabScroll, LinearLayout.LayoutParams(0, 44.dp(), 1f))
+            val row2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(toolbarColor)
+            }
+            row2.addView(backButton); row2.addView(forwardButton)
+            row2.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            actions.forEach { row2.addView(it) }
+            root.addView(row1); root.addView(row2)
+        } else {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(toolbarColor)
+            }
+            row.addView(backButton); row.addView(forwardButton)
+            row.addView(tabScroll, LinearLayout.LayoutParams(0, 48.dp(), 1f))
+            actions.forEach { row.addView(it) }
+            root.addView(row)
+        }
 
         // ---- 書き込みバー ----
         val drawBar = LinearLayout(this).apply {
@@ -236,6 +292,22 @@ class MainActivity : AppCompatActivity() {
             addView(drawBar)
         }
         root.addView(drawBarScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 44.dp()))
+
+        // ---- 進捗ボタン設置バー ----
+        pinBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xFFFFF3C4.toInt())
+            setPadding(12.dp(), 0, 4.dp(), 0)
+            visibility = View.GONE
+            addView(TextView(this@MainActivity).apply {
+                text = "問題番号の近くをタップ → 進捗ボタンを設置"
+                setTextColor(0xFF5D4300.toInt())
+                textSize = 14f
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(barButton("完了") { setPinMode(false) })
+        }
+        root.addView(pinBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 44.dp()))
 
         loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE
@@ -298,10 +370,10 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 20f
             gravity = Gravity.CENTER
-            minWidth = 44.dp()
-            setPadding(10.dp(), 0, 10.dp(), 0)
+            minWidth = 42.dp()
+            setPadding(8.dp(), 0, 8.dp(), 0)
             setBackgroundResource(selectableBg())
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 48.dp())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 44.dp())
             setOnClickListener { onClick() }
         }
 
@@ -320,19 +392,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
+    private fun updateNavButtons() {
+        val w = tabs.getOrNull(current)?.web
+        backButton.alpha = if (w?.canGoBack() == true) 1f else 0.35f
+        forwardButton.alpha = if (w?.canGoForward() == true) 1f else 0.35f
+    }
+
     // =====================================================================
     // タブ（§6）
     // =====================================================================
 
     private fun restoreTabs() {
-        tabs.forEach { runCatching { it.web.destroy() } }
+        tabs.forEach { runCatching { it.web.destroy() }; tabStrip.removeView(it.chip) }
         tabs.clear()
         webContainer.removeAllViews()
-        tabStrip.removeAllViews()
 
         val states = store.tabs.filter { it.url.isNotBlank() }
             .ifEmpty { listOf(TabState(title = "本棚", url = HOME_URL)) }
-        states.forEach { addTab(it.copy()) }
+        // 全タブを起動時に読み込んでおく（切り替えのたびに読み込み直さないため）
+        states.forEach { s ->
+            val t = addTab(s.copy())
+            t.loaded = true
+            t.web.loadUrl(t.state.url)
+        }
         selectTab(store.activeTab.coerceIn(0, tabs.size - 1))
     }
 
@@ -341,16 +423,18 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 14f
             maxLines = 1
-            gravity = Gravity.CENTER
-            setPadding(12.dp(), 6.dp(), 12.dp(), 6.dp())
+            gravity = Gravity.CENTER_VERTICAL
+            compoundDrawablePadding = 6.dp()
+            setPadding(8.dp(), 6.dp(), 12.dp(), 6.dp())
         }
         val tab = Tab(state, chip)
         tab.web = createWebView(tab)
-        tab.web.visibility = View.GONE
-        webContainer.addView(tab.web, matchParent())
+        // 一番下に入れる（今見ているタブを隠さない）。selectTab で最前面に出す
+        webContainer.addView(tab.web, 0, matchParent())
         chip.setOnClickListener { selectTab(tabs.indexOf(tab)) }
         chip.setOnLongClickListener { tabMenu(tab, it); true }
-        tabStrip.addView(chip, LinearLayout.LayoutParams(
+        // 「＋」の手前に入れる
+        tabStrip.addView(chip, tabStrip.indexOfChild(addTabChip), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { marginEnd = 4.dp() })
         tabs += tab
@@ -358,9 +442,23 @@ class MainActivity : AppCompatActivity() {
         return tab
     }
 
+    /** タブのファビコン: 青チャート／サクシード／それ以外（本棚） */
+    private fun faviconFor(state: TabState): Int {
+        val s = state.title + " " + state.url
+        return when {
+            Regex("青チャート|チャート式|基礎からの").containsMatchIn(s) -> R.drawable.fav_chart
+            s.contains("サクシード") -> R.drawable.fav_succeed
+            else -> R.drawable.fav_sviewer
+        }
+    }
+
     private fun refreshChip(tab: Tab) {
         val active = tabs.indexOf(tab) == current
-        tab.chip.text = tab.state.title.ifBlank { "タブ" }.take(16)
+        tab.chip.text = tab.state.title.ifBlank { "タブ" }.take(14)
+        ContextCompat.getDrawable(this, faviconFor(tab.state))?.let { d ->
+            d.setBounds(0, 0, 20.dp(), 20.dp())
+            tab.chip.setCompoundDrawablesRelative(d, null, null, null)
+        }
         tab.chip.background = GradientDrawable().apply {
             cornerRadius = 16.dp().toFloat()
             setColor(if (active) 0x55FFFFFF else 0x00FFFFFF)
@@ -368,18 +466,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 表示の切り替えだけを行う。全タブを VISIBLE のまま重ね、選んだタブを最前面に出す。
+     * 裏のタブにも「非表示」や onPause を通知しないので、ページ側の再読み込みが起きない。
+     */
     private fun selectTab(index: Int) {
         if (index !in tabs.indices) return
         current = index
-        tabs.forEachIndexed { i, t ->
-            if (i == index) { t.web.visibility = View.VISIBLE; t.web.onResume() }
-            else { t.web.visibility = View.GONE; t.web.onPause() }
-            refreshChip(t)
-        }
+        tabs.forEach { refreshChip(it) }
         val t = tabs[index]
+        t.web.bringToFront()
         if (!t.loaded) { t.loaded = true; t.web.loadUrl(t.state.url) }
         tabStrip.post { tabScroll.smoothScrollTo(t.chip.left - 24.dp(), 0) }
         loadInkForCurrent()
+        updateNavButtons()
         persistTabs()
     }
 
@@ -418,13 +518,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renameTabDialog(tab: Tab) {
-        val input = AutoCompleteTextView(this).apply {
-            setText(if (tab.state.customTitle) tab.state.title else "")
-            hint = "例: 青チャートIA"
-            setAdapter(ArrayAdapter(this@MainActivity, android.R.layout.simple_dropdown_item_1line, store.materials()))
-            threshold = 1
-            isSingleLine = true
-        }
+        val input = materialInput(if (tab.state.customTitle) tab.state.title else "")
         AlertDialog.Builder(this)
             .setTitle("タブ名（教材名）")
             .setView(padded(input))
@@ -455,7 +549,7 @@ class MainActivity : AppCompatActivity() {
     // WebView（§4・§5.1・§8）
     // =====================================================================
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
     private fun createWebView(tab: Tab): WebView {
         val w = WebView(this)
         w.settings.apply {
@@ -476,6 +570,17 @@ class MainActivity : AppCompatActivity() {
         }
         // ソーシャルログインは cognito ドメイン経由なのでサードパーティCookieを許可（§5.1）
         CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+
+        // 進捗ボタン: sviewer.jp の全フレーム（iframe含む）に progress.js を入れ、アプリと通信する
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(w, "cvBridge", SVIEWER_ORIGINS) { _, message, _, _, replyProxy ->
+                message.data?.let { onBridgeMessage(tab, it, replyProxy) }
+            }
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            runCatching { WebViewCompat.addDocumentStartJavaScript(w, progressJs, SVIEWER_ORIGINS) }
+        }
+
         w.webViewClient = Client(tab)
         w.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView, title: String?) {
@@ -502,13 +607,19 @@ class MainActivity : AppCompatActivity() {
             return handleNavigation(request.url)
         }
 
+        override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+            tab.proxies.clear()
+        }
+
         override fun onPageFinished(view: WebView, url: String) {
             injectAll(view, url)
             CookieManager.getInstance().flush()
+            if (tabs.getOrNull(current) === tab) updateNavButtons()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             onUrlChanged(tab, url)
+            if (tabs.getOrNull(current) === tab) updateNavButtons()
         }
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -541,6 +652,7 @@ class MainActivity : AppCompatActivity() {
         // 前回ページとして残すのは sviewer.jp の画面だけ（ログイン途中の一時URLは残さない）
         if (Domains.isSviewer(u.host) && u.getQueryParameter("code") == null) {
             tab.state.url = url
+            refreshChip(tab)
             persistTabs()
         }
         if (tabs.getOrNull(current) === tab) loadInkForCurrent()
@@ -558,22 +670,42 @@ class MainActivity : AppCompatActivity() {
         val host = Uri.parse(url).host
         injectStyle(view, url)
         if (Domains.isSviewer(host)) {
+            // document-start 注入が使えない古い WebView 向けの予備（トップフレームのみ）
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                view.evaluateJavascript(progressJs, null)
+            }
             val js = store.getString("customJs")
             if (js.isNotBlank()) view.evaluateJavascript(Injector.customScript(js), null)
-            // sviewer.jp 側にログインフォームが出ている場合だけ補助する
+            tryGoogleLogin(view)
+            // sviewer.jp 側にパスワード欄が出ている場合だけ数研アカウントの入力を補助する
             view.evaluateJavascript("!!document.querySelector('input[type=password]')") { has ->
                 if (has == "true") injectLogin(view)
             }
         } else if (Domains.isSukenLogin(host)) {
+            tryGoogleLogin(view)
             injectLogin(view)
         }
     }
 
-    /** §5.2 自動再ログイン。暴走防止のため自動送信は60秒に1回まで。 */
+    /** ログイン画面の「Googleでログイン」を自動で押す。60秒に1回まで。描画待ちで数回試す。 */
+    private fun tryGoogleLogin(view: WebView, attempt: Int = 0) {
+        if (!prefs.googleAutoLogin) return
+        if (System.currentTimeMillis() - prefs.lastAutoLoginAt < 60_000) return
+        view.evaluateJavascript(Injector.GOOGLE_CLICK_SCRIPT) { r ->
+            if (r == "\"clicked\"") {
+                prefs.lastAutoLoginAt = System.currentTimeMillis()
+                toast("Googleで再ログインしています…")
+            } else if (attempt < 3) {
+                view.postDelayed({ tryGoogleLogin(view, attempt + 1) }, 1500)
+            }
+        }
+    }
+
+    /** §5.2 数研アカウントの自動入力（ID/パスワード登録時のみ）。自動送信は60秒に1回まで。 */
     private fun injectLogin(view: WebView) {
         val cred = if (prefs.autoLogin) CredentialStore.load(this) else null
         val now = System.currentTimeMillis()
-        val submit = cred != null && now - prefs.lastAutoLoginAt > 60_000
+        val submit = cred != null && !prefs.googleAutoLogin && now - prefs.lastAutoLoginAt > 60_000
         if (submit) prefs.lastAutoLoginAt = now
         view.evaluateJavascript(Injector.loginScript(cred, submit), null)
     }
@@ -582,10 +714,174 @@ class MainActivity : AppCompatActivity() {
         val idx = webContainer.indexOfChild(tab.web)
         webContainer.removeView(tab.web)
         runCatching { tab.web.destroy() }
+        tab.proxies.clear()
         tab.web = createWebView(tab)
-        tab.web.visibility = if (tabs.indexOf(tab) == current) View.VISIBLE else View.GONE
-        webContainer.addView(tab.web, if (idx >= 0) idx else webContainer.childCount, matchParent())
+        webContainer.addView(tab.web, if (idx >= 0) idx else 0, matchParent())
+        if (tabs.indexOf(tab) == current) tab.web.bringToFront()
         if (tab.loaded) tab.web.loadUrl(tab.state.url)
+    }
+
+    // =====================================================================
+    // 進捗ボタン（progress.js との通信）
+    // =====================================================================
+
+    private fun onBridgeMessage(tab: Tab, data: String, proxy: JavaScriptReplyProxy) {
+        val m = runCatching { JSONObject(data) }.getOrNull() ?: return
+        if (tab.proxies.none { it === proxy }) tab.proxies += proxy
+        when (m.optString("t")) {
+            "hello" -> post(proxy, store.progressState(pinMode))
+            "pinAt" -> if (tabs.getOrNull(current) === tab) pinDialog(tab, null, m)
+            "mark" -> {
+                store.addMark(m.optString("id"), m.optString("material"), m.optString("number"),
+                    m.optString("sub"), m.optString("mark"))
+                broadcastProgress()
+            }
+            "undo" -> { store.undoMark(m.optString("id")); broadcastProgress() }
+            "pinEdit" -> store.pins[m.optString("pinId")]?.let { pinDialog(tab, it, null) }
+            "dump" -> dumpResults?.put(m.optJSONObject("data") ?: JSONObject())
+        }
+    }
+
+    @SuppressLint("RequiresFeature")
+    private fun post(proxy: JavaScriptReplyProxy, msg: String) {
+        runCatching { proxy.postMessage(msg) }
+    }
+
+    private fun broadcastProgress() {
+        val s = store.progressState(pinMode)
+        tabs.forEach { t -> t.proxies.toList().forEach { post(it, s) } }
+    }
+
+    private fun setPinMode(on: Boolean) {
+        if (on && drawing.editing) setEditing(false)
+        if (on && tabs.getOrNull(current)?.proxies.isNullOrEmpty()) {
+            toast("このページでは進捗ボタンを使えません（sviewer.jp の教材ページで使ってください）")
+            return
+        }
+        pinMode = on
+        pinBar.visibility = if (on) View.VISIBLE else View.GONE
+        pinButton.setBackgroundColor(if (on) 0x44FFFFFF else Color.TRANSPARENT)
+        val msg = JSONObject().put("t", "mode").put("pinMode", on).toString()
+        tabs.forEach { t -> t.proxies.toList().forEach { post(it, msg) } }
+    }
+
+    private fun currentMaterialGuess(tab: Tab?): String =
+        tab?.state?.takeIf { it.customTitle }?.title ?: lastPinMaterial
+
+    /** 番号の数字部分を +1 した候補（続けて置くときの手間を減らす） */
+    private fun nextNumber(n: String): String {
+        val m = Regex("(\\d+)(?!.*\\d)").find(n) ?: return ""
+        return n.replaceRange(m.range, (m.value.toInt() + 1).toString())
+    }
+
+    private fun pinDialog(tab: Tab, existing: Pin?, req: JSONObject?) {
+        val material = materialInput(existing?.material ?: currentMaterialGuess(tab))
+        val number = EditText(this).apply {
+            hint = "問題番号（例: 164、例題23）"
+            setText(existing?.number ?: nextNumber(lastPinNumber))
+            isSingleLine = true
+            selectAll()
+        }
+        val subs = EditText(this).apply {
+            hint = "小問の数（(1)(2)…で分ける場合。分けないなら空欄）"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(existing?.subs?.takeIf { it.size > 1 }?.size?.toString() ?: "")
+            isSingleLine = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(material); addView(number); addView(subs)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "進捗ボタンを置く" else "進捗ボタンを編集")
+            .setView(padded(box))
+            .setPositiveButton("保存") { _, _ ->
+                val mat = material.text.toString().trim()
+                val num = number.text.toString().trim()
+                if (num.isEmpty()) { toast("問題番号を入れてください"); return@setPositiveButton }
+                val n = subs.text.toString().toIntOrNull() ?: 0
+                val subList = if (n >= 2) (1..minOf(n, 20)).map { "($it)" } else listOf("")
+                val p = existing ?: Pin(
+                    UUID.randomUUID().toString(), "", "", listOf(""),
+                    req?.optString("url").orEmpty(), req?.optString("page").orEmpty(),
+                    (req?.optJSONObject("anchor") ?: JSONObject()).toString(),
+                    req?.optDouble("x") ?: 0.0, req?.optDouble("y") ?: 0.0, 0,
+                )
+                p.material = mat; p.number = num; p.subs = subList
+                store.putPin(p)
+                lastPinMaterial = mat; lastPinNumber = num
+                broadcastProgress()
+            }
+            .apply {
+                if (existing != null) setNeutralButton("ボタンを削除") { _, _ ->
+                    store.deletePin(existing.id)
+                    broadcastProgress()
+                    toast("ボタンを削除しました（記録は残ります）")
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.show()
+        number.requestFocus()
+    }
+
+    private fun problemLabel(r: ProblemRecord) = "${r.number}${r.sub}"
+
+    private fun progressListDialog() {
+        val list = store.liveProblems()
+        if (list.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("進捗")
+                .setMessage("まだ記録がありません。\n◎ で紙面の問題番号の近くにボタンを置き、押して ⭕🔺❌ を付けてください。")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val labels = list.map { r ->
+            val hist = r.entries.asReversed().take(5).joinToString(" ") { it.mark + store.shortDate(it.date) }
+            "${r.material}  ${problemLabel(r)}\n　$hist"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("進捗（タップでそのページへ）")
+            .setItems(labels) { _, i ->
+                val r = list[i]
+                val pin = store.livePins().firstOrNull {
+                    it.material == r.material && it.number == r.number && r.sub in it.subs
+                }
+                if (pin == null || pin.url.isBlank()) { toast("ボタンの場所が見つかりません"); return@setItems }
+                tabs.getOrNull(current)?.let { t -> t.loaded = true; t.web.loadUrl(pin.url) }
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    /** 開発用: ページの構造（画像・canvas・問題番号らしき文字の有無）を集めてコピー／共有できるようにする */
+    private fun dumpPageStructure() {
+        val tab = tabs.getOrNull(current) ?: return
+        val results = JSONArray()
+        dumpResults = results
+        val req = JSONObject().put("t", "dump").toString()
+        tab.proxies.toList().forEach { post(it, req) }
+        toast("調べています…")
+        webContainer.postDelayed({
+            dumpResults = null
+            val out = JSONObject()
+                .put("app", BuildConfig.VERSION_NAME)
+                .put("webview", WebViewCompat.getCurrentWebViewPackage(this)?.versionName ?: "?")
+                .put("documentStart", WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+                .put("framesWithScript", tab.proxies.size)
+                .put("frames", results)
+                .toString(1)
+            AlertDialog.Builder(this)
+                .setTitle("ページ構造（${results.length()} フレーム）")
+                .setMessage(out.take(3000) + if (out.length > 3000) "\n…" else "")
+                .setPositiveButton("コピー") { _, _ ->
+                    getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("page-structure", out))
+                    toast("コピーしました")
+                }
+                .setNeutralButton("共有") { _, _ -> shareText(out) }
+                .setNegativeButton("閉じる", null)
+                .show()
+        }, 1500)
     }
 
     // =====================================================================
@@ -608,6 +904,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setEditing(on: Boolean) {
+        if (on && pinMode) setPinMode(false)
         if (on) loadInkForCurrent()
         drawing.editing = on
         drawBarScroll.visibility = if (on) View.VISIBLE else View.GONE
@@ -616,7 +913,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =====================================================================
-    // ブックマーク・進捗（§6）
+    // ブックマーク（§6）
     // =====================================================================
 
     private fun padded(v: View): View = FrameLayout(this).apply {
@@ -644,13 +941,9 @@ class MainActivity : AppCompatActivity() {
             hint = "メモ（任意）"
             setText(existing?.memo ?: "")
         }
-        val updateProgress = CheckBox(this).apply {
-            text = "進捗もこの番号に更新する"
-            isChecked = existing == null
-        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(material); addView(number); addView(memo); addView(updateProgress)
+            addView(material); addView(number); addView(memo)
         }
         if (existing == null && material.text.isBlank()) {
             tab.web.evaluateJavascript(Injector.PAGE_INFO_SCRIPT) { raw ->
@@ -670,9 +963,6 @@ class MainActivity : AppCompatActivity() {
                 val b = existing ?: Bookmark(UUID.randomUUID().toString(), "", "", "", tab.web.url ?: tab.state.url, 0)
                 b.material = m; b.number = n; b.memo = memo.text.toString().trim()
                 store.putBookmark(b)
-                if (updateProgress.isChecked && m.isNotEmpty() && n.isNotEmpty()) {
-                    store.putProgress(m, n, store.progress[m]?.takeIf { !it.deleted }?.note.orEmpty())
-                }
                 toast("保存しました")
             }
             .setNegativeButton("キャンセル", null)
@@ -734,45 +1024,6 @@ class MainActivity : AppCompatActivity() {
         t.web.loadUrl(b.url)
     }
 
-    private fun progressDialog() {
-        val list = store.liveProgress()
-        val labels = list.map { p ->
-            "${p.material}　${p.lastNumber} まで" + if (p.note.isNotBlank()) "\n　${p.note}" else ""
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("進捗（タップで編集）")
-            .apply {
-                if (list.isEmpty()) setMessage("まだありません。ブックマーク保存時にも更新できます。")
-                else setItems(labels) { _, i -> editProgressDialog(list[i]) }
-            }
-            .setPositiveButton("追加") { _, _ -> editProgressDialog(null) }
-            .setNegativeButton("閉じる", null)
-            .show()
-    }
-
-    private fun editProgressDialog(p: Progress?) {
-        val tab = tabs.getOrNull(current)
-        val material = materialInput(p?.material ?: tab?.state?.takeIf { it.customTitle }?.title.orEmpty())
-        val number = EditText(this).apply { hint = "どこまで終わったか（例: 164）"; setText(p?.lastNumber ?: ""); isSingleLine = true }
-        val note = EditText(this).apply { hint = "メモ（任意）"; setText(p?.note ?: "") }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(material); addView(number); addView(note)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (p == null) "進捗を追加" else "進捗を編集")
-            .setView(padded(box))
-            .setPositiveButton("保存") { _, _ ->
-                val m = material.text.toString().trim()
-                if (m.isEmpty()) { toast("教材名を入れてください"); return@setPositiveButton }
-                if (p != null && p.material != m) store.deleteProgress(p.material)
-                store.putProgress(m, number.text.toString().trim(), note.text.toString().trim())
-            }
-            .apply { if (p != null) setNeutralButton("削除") { _, _ -> store.deleteProgress(p.material) } }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
     private fun shareText(text: String) {
         suppressLockOnce = true
         startActivity(Intent.createChooser(
@@ -789,7 +1040,7 @@ class MainActivity : AppCompatActivity() {
         val m = popup.menu
         m.add(0, 1, 0, "タブ名（教材名）を変更")
         m.add(0, 2, 1, "タブを閉じる")
-        m.add(0, 3, 2, "進捗")
+        m.add(0, 3, 2, "進捗一覧")
         m.add(0, 4, 3, "このページを共有")
         m.add(0, 5, 4, "再読み込み")
         m.add(0, 6, 5, "本棚（トップ）へ")
@@ -798,12 +1049,13 @@ class MainActivity : AppCompatActivity() {
         m.add(0, 9, 8, "ダークモード").setCheckable(true).isChecked = store.getBool("darkMode")
         m.add(0, 10, 9, "画面の向き…")
         m.add(0, 11, 10, "設定…")
+        m.add(0, 12, 11, "ページ構造を調べる（開発用）")
         popup.setOnMenuItemClickListener { item ->
             val tab = tabs.getOrNull(current)
             when (item.itemId) {
                 1 -> tab?.let { renameTabDialog(it) }
                 2 -> tab?.let { closeTab(it) }
-                3 -> progressDialog()
+                3 -> progressListDialog()
                 4 -> tab?.let { shareText("${it.state.title}\n${it.web.url ?: it.state.url}") }
                 5 -> tab?.web?.reload()
                 6 -> tab?.web?.loadUrl(HOME_URL)
@@ -812,6 +1064,7 @@ class MainActivity : AppCompatActivity() {
                 9 -> { store.setSetting("darkMode", !store.getBool("darkMode")); applySettings() }
                 10 -> orientationDialog()
                 11 -> settingsDialog()
+                12 -> dumpPageStructure()
             }
             true
         }
@@ -860,29 +1113,34 @@ class MainActivity : AppCompatActivity() {
             else -> "最終 " + SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(prefs.lastSyncAt))
         }
         val items = arrayOf(
-            "数研アカウントのID・パスワード（" + (if (CredentialStore.has(this)) "登録済み" else "未登録") + "）",
-            "自動再ログイン: " + onOff(prefs.autoLogin),
+            "Googleで自動再ログイン: " + onOff(prefs.googleAutoLogin),
             "起動時の指紋ロック: " + onOff(prefs.appLock),
             "オンライン保存（同期）: $syncStatus",
             "書き込みはスタイラスのみ: " + onOff(store.getBool("stylusOnly")),
             "カスタムCSS（見た目の改変）",
             "カスタムJS（操作の改変）",
             "ログアウト（Cookie削除）",
+            "数研アカウントのID・パスワード（" + (if (CredentialStore.has(this)) "登録済み" else "未登録") + "）",
+            "数研アカウントで自動再ログイン: " + onOff(prefs.autoLogin),
             "このアプリについて",
         )
         AlertDialog.Builder(this)
             .setTitle("設定")
             .setItems(items) { _, i ->
                 when (i) {
-                    0 -> credentialsDialog()
-                    1 -> toggleAutoLogin()
-                    2 -> toggleAppLock()
-                    3 -> syncDialog()
-                    4 -> { store.setSetting("stylusOnly", !store.getBool("stylusOnly")); applySettings(); settingsDialog() }
-                    5 -> codeDialog("カスタムCSS", "customCss", "例: .header{display:none}")
-                    6 -> codeDialog("カスタムJS", "customJs", "ページ読み込み時に1回実行されます")
-                    7 -> logoutDialog()
-                    8 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
+                    0 -> {
+                        prefs.googleAutoLogin = !prefs.googleAutoLogin
+                        toast("Googleで自動再ログイン: " + onOff(prefs.googleAutoLogin))
+                    }
+                    1 -> toggleAppLock()
+                    2 -> syncDialog()
+                    3 -> { store.setSetting("stylusOnly", !store.getBool("stylusOnly")); applySettings(); settingsDialog() }
+                    4 -> codeDialog("カスタムCSS", "customCss", "例: .header{display:none}")
+                    5 -> codeDialog("カスタムJS", "customJs", "ページ読み込み時に1回実行されます")
+                    6 -> logoutDialog()
+                    7 -> credentialsDialog()
+                    8 -> toggleAutoLogin()
+                    9 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
                         .setMessage("バージョン ${BuildConfig.VERSION_NAME}\n\nエスビューア（sviewer.jp）を表示する個人用ブラウザです。教材の取得・表示は公式サイトのまま行います。")
                         .setPositiveButton("OK", null).show()
                 }
@@ -905,7 +1163,7 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val note = TextView(this).apply {
-            text = "端末内だけに暗号化して保存します（オンラインには送りません）。\nGoogleログインのパスワードは保存できません。"
+            text = "Googleログインを使う場合は不要です。\n端末内だけに暗号化して保存します（オンラインには送りません）。"
             textSize = 12f
             setPadding(0, 8.dp(), 0, 0)
         }
@@ -922,7 +1180,7 @@ class MainActivity : AppCompatActivity() {
                 if (i.isEmpty() || p.isEmpty()) { toast("IDとパスワードを入れてください"); return@setPositiveButton }
                 CredentialStore.save(this, i, p)
                 prefs.autoLogin = true
-                toast("保存しました（自動再ログイン ON）")
+                toast("保存しました（数研アカウントで自動再ログイン ON）")
             }
             .apply {
                 if (saved != null) setNeutralButton("削除") { _, _ ->
@@ -940,7 +1198,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         prefs.autoLogin = !prefs.autoLogin
-        toast("自動再ログイン: " + onOff(prefs.autoLogin))
+        toast("数研アカウントで自動再ログイン: " + onOff(prefs.autoLogin))
     }
 
     private fun authenticators() =

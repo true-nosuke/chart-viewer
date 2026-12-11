@@ -22,10 +22,31 @@ data class Bookmark(
     var deleted: Boolean = false,
 )
 
-data class Progress(
-    val material: String,
-    var lastNumber: String,
-    var note: String,
+/** 1回分の記録（日付と ⭕🔺❌） */
+data class MarkEntry(val date: String, val mark: String)
+
+/** 問題（小問）ごとの記録。id = "教材名|番号|小問"（例: "青チャートIA|164|(2)"） */
+class ProblemRecord(
+    val id: String,
+    var material: String,
+    var number: String,
+    var sub: String,
+    var entries: MutableList<MarkEntry>,
+    var updatedAt: Long,
+    var deleted: Boolean = false,
+)
+
+/** 紙面上に置いた進捗ボタン。anchor はページ内の要素を特定する情報（progress.js が作る JSON） */
+class Pin(
+    val id: String,
+    var material: String,
+    var number: String,
+    var subs: List<String>,
+    var url: String,
+    var page: String,
+    var anchor: String,
+    var x: Double,
+    var y: Double,
     var updatedAt: Long,
     var deleted: Boolean = false,
 )
@@ -50,7 +71,8 @@ class Store(context: Context) {
     private val file = File(context.filesDir, "store.json")
 
     val bookmarks = LinkedHashMap<String, Bookmark>()
-    val progress = LinkedHashMap<String, Progress>()
+    val problems = LinkedHashMap<String, ProblemRecord>()
+    val pins = LinkedHashMap<String, Pin>()
     val ink = HashMap<String, Ink>()
 
     var tabs: MutableList<TabState> = mutableListOf()
@@ -92,12 +114,15 @@ class Store(context: Context) {
         bookmarks.values.filter { !it.deleted }
             .sortedWith(compareBy<Bookmark> { it.material }.thenBy { numberSortKey(it.number) })
 
-    fun liveProgress(): List<Progress> =
-        progress.values.filter { !it.deleted }.sortedBy { it.material }
+    fun livePins(): List<Pin> = pins.values.filter { !it.deleted }
+
+    fun liveProblems(): List<ProblemRecord> =
+        problems.values.filter { !it.deleted && it.entries.isNotEmpty() }
+            .sortedWith(compareBy<ProblemRecord> { it.material }.thenBy { numberSortKey(it.number) }.thenBy { it.sub })
 
     fun materials(): List<String> =
         (bookmarks.values.filter { !it.deleted }.map { it.material } +
-            progress.values.filter { !it.deleted }.map { it.material } +
+            pins.values.filter { !it.deleted }.map { it.material } +
             tabs.filter { it.customTitle }.map { it.title })
             .filter { it.isNotBlank() }.distinct().sorted()
 
@@ -112,14 +137,62 @@ class Store(context: Context) {
         save()
     }
 
-    fun putProgress(material: String, number: String, note: String) {
-        progress[material] = Progress(material, number, note, System.currentTimeMillis())
+    /** 今日の記録を付ける。同じ日に付け直したら上書き（押し間違い対策） */
+    fun addMark(id: String, material: String, number: String, sub: String, mark: String) {
+        val today = java.time.LocalDate.now().toString()
+        val r = problems[id]?.takeIf { !it.deleted }
+            ?: ProblemRecord(id, material, number, sub, mutableListOf(), 0)
+        if (r.entries.lastOrNull()?.date == today) r.entries.removeAt(r.entries.size - 1)
+        r.entries.add(MarkEntry(today, mark))
+        while (r.entries.size > 50) r.entries.removeAt(0)
+        r.updatedAt = System.currentTimeMillis()
+        problems[id] = r
         save()
     }
 
-    fun deleteProgress(material: String) {
-        progress[material]?.let { it.deleted = true; it.updatedAt = System.currentTimeMillis() }
+    fun undoMark(id: String) {
+        val r = problems[id] ?: return
+        if (r.entries.isEmpty()) return
+        r.entries.removeAt(r.entries.size - 1)
+        r.updatedAt = System.currentTimeMillis()
         save()
+    }
+
+    fun putPin(p: Pin) {
+        p.updatedAt = System.currentTimeMillis()
+        pins[p.id] = p
+        save()
+    }
+
+    fun deletePin(id: String) {
+        pins[id]?.let { it.deleted = true; it.updatedAt = System.currentTimeMillis() }
+        save()
+    }
+
+    /** progress.js に渡す状態 */
+    fun progressState(pinMode: Boolean): String {
+        val pinArr = JSONArray()
+        livePins().forEach { p ->
+            pinArr.put(JSONObject().apply {
+                put("id", p.id); put("material", p.material); put("number", p.number)
+                put("subs", JSONArray(p.subs)); put("page", p.page)
+                put("anchor", runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject()))
+                put("x", p.x); put("y", p.y)
+            })
+        }
+        val rec = JSONObject()
+        problems.values.filter { !it.deleted && it.entries.isNotEmpty() }.forEach { r ->
+            rec.put(r.id, JSONArray().apply {
+                r.entries.asReversed().take(5).forEach { e ->
+                    put(JSONObject().put("d", shortDate(e.date)).put("m", e.mark))
+                }
+            })
+        }
+        return JSONObject()
+            .put("t", "state").put("pinMode", pinMode)
+            .put("today", shortDate(java.time.LocalDate.now().toString()))
+            .put("pins", pinArr).put("records", rec)
+            .toString()
     }
 
     fun putInk(pageKey: String, strokes: List<Stroke>) {
@@ -141,11 +214,24 @@ class Store(context: Context) {
                 })
             }
         })
-        root.put("progress", JSONArray().apply {
-            progress.values.forEach { p ->
+        root.put("problems", JSONArray().apply {
+            problems.values.forEach { r ->
                 put(JSONObject().apply {
-                    put("material", p.material); put("lastNumber", p.lastNumber)
-                    put("note", p.note); put("updatedAt", p.updatedAt); put("deleted", p.deleted)
+                    put("id", r.id); put("material", r.material); put("number", r.number); put("sub", r.sub)
+                    put("updatedAt", r.updatedAt); put("deleted", r.deleted)
+                    put("entries", JSONArray().apply {
+                        r.entries.forEach { e -> put(JSONObject().put("date", e.date).put("mark", e.mark)) }
+                    })
+                })
+            }
+        })
+        root.put("pins", JSONArray().apply {
+            pins.values.forEach { p ->
+                put(JSONObject().apply {
+                    put("id", p.id); put("material", p.material); put("number", p.number)
+                    put("subs", JSONArray(p.subs)); put("url", p.url); put("page", p.page)
+                    put("anchor", p.anchor); put("x", p.x); put("y", p.y)
+                    put("updatedAt", p.updatedAt); put("deleted", p.deleted)
                 })
             }
         })
@@ -202,13 +288,26 @@ class Store(context: Context) {
             val cur = bookmarks[b.id]
             if (cur == null || b.updatedAt > cur.updatedAt) { bookmarks[b.id] = b; changed += "bookmarks" }
         }
-        root.optJSONArray("progress")?.forEachObject { o ->
-            val p = Progress(
-                o.getString("material"), o.optString("lastNumber"), o.optString("note"),
-                o.optLong("updatedAt"), o.optBoolean("deleted"),
+        root.optJSONArray("problems")?.forEachObject { o ->
+            val entries = mutableListOf<MarkEntry>()
+            o.optJSONArray("entries")?.forEachObject { e -> entries += MarkEntry(e.optString("date"), e.optString("mark")) }
+            val r = ProblemRecord(
+                o.getString("id"), o.optString("material"), o.optString("number"), o.optString("sub"),
+                entries, o.optLong("updatedAt"), o.optBoolean("deleted"),
             )
-            val cur = progress[p.material]
-            if (cur == null || p.updatedAt > cur.updatedAt) { progress[p.material] = p; changed += "progress" }
+            val cur = problems[r.id]
+            if (cur == null || r.updatedAt > cur.updatedAt) { problems[r.id] = r; changed += "problems" }
+        }
+        root.optJSONArray("pins")?.forEachObject { o ->
+            val subsArr = o.optJSONArray("subs") ?: JSONArray()
+            val p = Pin(
+                o.getString("id"), o.optString("material"), o.optString("number"),
+                List(subsArr.length()) { subsArr.optString(it) },
+                o.optString("url"), o.optString("page"), o.optString("anchor", "{}"),
+                o.optDouble("x"), o.optDouble("y"), o.optLong("updatedAt"), o.optBoolean("deleted"),
+            )
+            val cur = pins[p.id]
+            if (cur == null || p.updatedAt > cur.updatedAt) { pins[p.id] = p; changed += "pins" }
         }
         root.optJSONArray("ink")?.forEachObject { o ->
             val key = o.getString("pageKey")
@@ -256,8 +355,14 @@ class Store(context: Context) {
         for (i in 0 until length()) optJSONObject(i)?.let { runCatching { f(it) } }
     }
 
+    /** "2026-12-11" → "12/11" */
+    fun shortDate(iso: String): String {
+        val parts = iso.split("-")
+        return if (parts.size == 3) "${parts[1].toInt()}/${parts[2].toInt()}" else iso
+    }
+
     /** "164" < "1000"、"例題12" などは数字部分で並べる */
-    private fun numberSortKey(n: String): String {
+    fun numberSortKey(n: String): String {
         val digits = Regex("\\d+").find(n)?.value ?: return "~$n"
         return digits.padStart(8, '0') + n
     }
