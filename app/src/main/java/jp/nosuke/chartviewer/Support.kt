@@ -1,0 +1,214 @@
+package jp.nosuke.chartviewer
+
+import android.content.Context
+import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+const val HOME_URL = "https://sviewer.jp/"
+
+/** 端末内だけの設定（同期しない）。 */
+class AppPrefs(context: Context) {
+    private val sp = context.getSharedPreferences("local", Context.MODE_PRIVATE)
+
+    var syncUri: Uri?
+        get() = sp.getString("syncUri", null)?.let(Uri::parse)
+        set(v) = sp.edit().putString("syncUri", v?.toString()).apply()
+
+    var syncDirty: Boolean
+        get() = sp.getBoolean("syncDirty", false)
+        set(v) = sp.edit().putBoolean("syncDirty", v).apply()
+
+    var lastSyncAt: Long
+        get() = sp.getLong("lastSyncAt", 0)
+        set(v) = sp.edit().putLong("lastSyncAt", v).apply()
+
+    var autoLogin: Boolean
+        get() = sp.getBoolean("autoLogin", false)
+        set(v) = sp.edit().putBoolean("autoLogin", v).apply()
+
+    var lastAutoLoginAt: Long
+        get() = sp.getLong("lastAutoLoginAt", 0)
+        set(v) = sp.edit().putLong("lastAutoLoginAt", v).apply()
+
+    var appLock: Boolean
+        get() = sp.getBoolean("appLock", false)
+        set(v) = sp.edit().putBoolean("appLock", v).apply()
+}
+
+/**
+ * 数研アカウントのID・パスワード。Android Keystore の AES-GCM 鍵で暗号化し、端末内だけに置く（§5.2）。
+ * 鍵は端末外に取り出せず、アプリのバックアップ対象からも外している（data_extraction_rules.xml）。
+ */
+object CredentialStore {
+    private const val ALIAS = "chartviewer_credentials"
+    private const val PREF = "cred"
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    fun save(context: Context, id: String, password: String) {
+        val plain = JSONObject().put("id", id).put("pw", password).toString().toByteArray()
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        val enc = Base64.encodeToString(c.iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(c.doFinal(plain), Base64.NO_WRAP)
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString("v", enc).apply()
+    }
+
+    fun load(context: Context): Pair<String, String>? = runCatching {
+        val enc = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("v", null)
+            ?: return null
+        val (iv, ct) = enc.split(":").map { Base64.decode(it, Base64.NO_WRAP) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        val o = JSONObject(String(c.doFinal(ct)))
+        o.getString("id") to o.getString("pw")
+    }.getOrNull()
+
+    fun has(context: Context) =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).contains("v")
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().clear().apply()
+        runCatching {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS)
+        }
+    }
+}
+
+/** §4 許可ドメイン。これ以外への画面遷移は既定ブラウザで開く。 */
+object Domains {
+    private val exact = setOf(
+        "sviewer.jp",
+        "account.chart.co.jp",
+        "www.chart.co.jp",
+        "cai-social-login.auth.ap-northeast-1.amazoncognito.com",
+        // Google
+        "accounts.google.com", "accounts.google.co.jp", "accounts.youtube.com",
+        // Apple
+        "appleid.apple.com", "idmsa.apple.com",
+        // Microsoft
+        "login.microsoftonline.com", "login.live.com", "login.microsoft.com", "account.live.com",
+    )
+
+    fun allowed(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h in exact || h.endsWith(".sviewer.jp")
+    }
+
+    fun isSviewer(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h == "sviewer.jp" || h.endsWith(".sviewer.jp")
+    }
+
+    /** 数研アカウントのログイン画面が出るドメイン（自動入力の対象。Google等には入力しない） */
+    fun isSukenLogin(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h == "account.chart.co.jp" || h.endsWith(".amazoncognito.com")
+    }
+}
+
+/** §8 ページ内改変（JS/CSS注入）。すべて try/catch で包み、失敗しても公式表示のまま使えるようにする。 */
+object Injector {
+
+    private const val DARK_CSS =
+        "html{filter:invert(1) hue-rotate(180deg)!important;background:#fff!important}" +
+            "img,video,canvas,picture,iframe,[style*=\"background-image\"]" +
+            "{filter:invert(1) hue-rotate(180deg)!important}"
+
+    fun styleScript(dark: Boolean, customCss: String): String {
+        val css = (if (dark) DARK_CSS else "") + "\n" + customCss
+        return """
+            (function(){try{
+              var css=${JSONObject.quote(css)};
+              var s=document.getElementById('cv-style');
+              if(!s){s=document.createElement('style');s.id='cv-style';
+                (document.head||document.documentElement).appendChild(s);}
+              if(s.textContent!==css)s.textContent=css;
+            }catch(e){}})();
+        """.trimIndent()
+    }
+
+    fun customScript(js: String): String =
+        "(function(){if(window.__cvCustomDone)return;window.__cvCustomDone=true;try{\n$js\n}catch(e){console.log('cv custom js: '+e)}})();"
+
+    /**
+     * ログイン画面の補助。
+     * - 「ログイン状態を保持する」系のチェックボックスを自動でONにする。
+     * - credentials が渡されたら ID/パスワードを入れ、submit=true なら送信する。
+     * ログイン画面がJSで後から描画される場合に備え、最大10秒ほど待つ。
+     */
+    fun loginScript(credentials: Pair<String, String>?, submit: Boolean): String {
+        val id = credentials?.first?.let { JSONObject.quote(it) } ?: "null"
+        val pw = credentials?.second?.let { JSONObject.quote(it) } ?: "null"
+        return """
+            (function(){
+              if(window.__cvLogin)return; window.__cvLogin=true;
+              var ID=$id, PW=$pw, SUBMIT=${submit};
+              function labelText(b){
+                var t='';
+                var l=b.closest('label'); if(l)t=l.innerText||'';
+                if(!t&&b.id){var f=document.querySelector('label[for="'+b.id+'"]'); if(f)t=f.innerText||'';}
+                if(!t&&b.parentElement)t=b.parentElement.innerText||'';
+                return t;
+              }
+              function setv(el,v){
+                var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+                d.set.call(el,v);
+                el.dispatchEvent(new Event('input',{bubbles:true}));
+                el.dispatchEvent(new Event('change',{bubbles:true}));
+              }
+              function attempt(n){
+                try{
+                  var pwf=document.querySelector('input[type=password]');
+                  if(!pwf){ if(n<20)setTimeout(function(){attempt(n+1)},500); return; }
+                  document.querySelectorAll('input[type=checkbox]').forEach(function(b){
+                    if(!b.checked && /ログイン.{0,4}保持|ログインしたまま|次回から|remember|keep me/i.test(labelText(b))) b.click();
+                  });
+                  if(ID===null)return;
+                  var root=pwf.form||document;
+                  var idf=root.querySelector('input[type=email],input[autocomplete=username],input[name*=user i],input[name*=mail i],input[name*=login i],input[id*=user i],input[id*=mail i],input[type=text]');
+                  if(!idf)return;
+                  if(!idf.value)setv(idf,ID);
+                  if(!pwf.value)setv(pwf,PW);
+                  if(!SUBMIT)return;
+                  setTimeout(function(){
+                    var btn=root.querySelector('button[type=submit],input[type=submit]');
+                    if(!btn){
+                      btn=Array.prototype.find.call(document.querySelectorAll('button,input[type=button]'),
+                        function(b){return /ログイン|サインイン|log ?in|sign ?in/i.test(b.innerText||b.value||'')});
+                    }
+                    if(btn)btn.click();
+                    else if(pwf.form){ if(pwf.form.requestSubmit)pwf.form.requestSubmit(); else pwf.form.submit(); }
+                  },500);
+                }catch(e){console.log('cv login: '+e)}
+              }
+              attempt(0);
+            })();
+        """.trimIndent()
+    }
+
+    /** ブックマーク名の候補用に、画面上の見出しっぽい文字列を拾う（読み取るのはUIの文字だけ） */
+    const val PAGE_INFO_SCRIPT =
+        "(function(){try{var h=document.querySelector('h1,h2,[class*=title i]');" +
+            "return JSON.stringify({title:document.title||'',heading:h?(h.innerText||'').trim().slice(0,60):''});" +
+            "}catch(e){return '{}'}})()"
+}
