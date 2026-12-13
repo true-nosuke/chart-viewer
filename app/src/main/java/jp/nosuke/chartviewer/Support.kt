@@ -46,6 +46,62 @@ class AppPrefs(context: Context) {
         get() = sp.getBoolean("googleAutoLogin", true)
         set(v) = sp.edit().putBoolean("googleAutoLogin", v).apply()
 
+    /** 層B（ページ上に重ねる: 紙面の進捗ボタン）。数研出版の確認が取れるまで既定 OFF */
+    var layerOverlay: Boolean
+        get() = sp.getBoolean("layerOverlay", false)
+        set(v) = sp.edit().putBoolean("layerOverlay", v).apply()
+
+    /** 層C（公式の動きを変える: カスタムCSS/JS・自動クリック・自動入力）。既定 OFF */
+    var layerModify: Boolean
+        get() = sp.getBoolean("layerModify", false)
+        set(v) = sp.edit().putBoolean("layerModify", v).apply()
+
+    private fun strList(key: String): MutableList<String> = runCatching {
+        val a = org.json.JSONArray(sp.getString(key, "[]")); MutableList(a.length()) { a.getString(it) }
+    }.getOrDefault(mutableListOf())
+
+    private fun putStrList(key: String, v: List<String>) =
+        sp.edit().putString(key, org.json.JSONArray(v).toString()).apply()
+
+    /** 最近使った教材ID（新しい順） */
+    var recentBooks: List<String>
+        get() = strList("recentBooks")
+        set(v) = putStrList("recentBooks", v.distinct().take(20))
+
+    /** 最近開いた問題（"教材ID|問題コード"、新しい順） */
+    var recentCodes: List<String>
+        get() = strList("recentCodes")
+        set(v) = putStrList("recentCodes", v.distinct().take(10))
+
+    fun touchBook(id: String) { recentBooks = listOf(id) + recentBooks }
+    fun touchCode(bookId: String, code: String) { recentCodes = listOf("$bookId|$code") + recentCodes; touchBook(bookId) }
+
+    fun lastLetter(bookId: String): String? = sp.getString("lastLetter_$bookId", null)
+    fun setLastLetter(bookId: String, l: String) = sp.edit().putString("lastLetter_$bookId", l).apply()
+
+    var lastPinCode: String
+        get() = sp.getString("lastPinCode", "") ?: ""
+        set(v) = sp.edit().putString("lastPinCode", v).apply()
+
+    var lastSubCount: Int
+        get() = sp.getInt("lastSubCount", 0)
+        set(v) = sp.edit().putInt("lastSubCount", v).apply()
+
+    /** §4.1 ログイン切れの記録（"ログイン確認時刻,切れた時刻" 新しい順） */
+    var loginLog: List<String>
+        get() = strList("loginLog")
+        set(v) = putStrList("loginLog", v.take(20))
+
+    /** ログイン済みと最初に確認した時刻（0 = ログイン画面にいる） */
+    var loggedInSince: Long
+        get() = sp.getLong("loggedInSince", 0)
+        set(v) = sp.edit().putLong("loggedInSince", v).apply()
+
+    /** ログイン切れの直前に開いていた URL（ログイン後に戻す） */
+    var resumeUrl: String?
+        get() = sp.getString("resumeUrl", null)
+        set(v) = sp.edit().putString("resumeUrl", v).apply()
+
     var appLock: Boolean
         get() = sp.getBoolean("appLock", false)
         set(v) = sp.edit().putBoolean("appLock", v).apply()

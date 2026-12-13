@@ -46,9 +46,6 @@
       rebuild();
     } else if (m.t === 'mode') {
       S.pinMode = !!m.pinMode;
-    } else if (m.t === 'dump') {
-      var d; try { d = dump(); } catch (e) { d = { error: String(e) }; }
-      send({ t: 'dump', data: d });
     }
   }
 
@@ -160,12 +157,8 @@
     return layer;
   }
 
-  function pid(p, sub) { return p.material + '|' + p.number + '|' + sub; }
-
-  function chipLabel(p, sub, i) {
-    if (!sub) return p.number;
-    return i === 0 ? p.number + sub : sub;
-  }
+  // チップ（小問ごとのボタン）の記録ID と表示名はアプリ側が決めて渡す
+  function chipsOf(p) { return p.chips && p.chips.length ? p.chips : []; }
 
   function rebuild() {
     if (!ensureLayer()) return;
@@ -181,12 +174,12 @@
       }
       n.pin = p; n.at = 0;
       n.el.textContent = '';
-      (p.subs && p.subs.length ? p.subs : ['']).forEach(function (sub, i) {
-        var e = (S.rec[pid(p, sub)] || [])[0];
+      chipsOf(p).forEach(function (ch) {
+        var e = (S.rec[ch.id] || [])[0];
         var c = document.createElement('span');
         c.className = 'cv-chip';
-        c.dataset.act = 'chip'; c.dataset.pin = p.id; c.dataset.sub = sub;
-        c.appendChild(document.createTextNode(chipLabel(p, sub, i) + ' ' + (e ? e.m : '＋')));
+        c.dataset.act = 'chip'; c.dataset.pin = p.id; c.dataset.rid = ch.id; c.dataset.label = ch.label;
+        c.appendChild(document.createTextNode(ch.label + ' ' + (e ? e.m : '＋')));
         if (e) {
           var d = document.createElement('span');
           d.className = 'cv-d'; d.textContent = e.d;
@@ -237,21 +230,22 @@
     return b;
   }
 
-  function openTip(chip, p, sub) {
+  function openTip(chip, p, rid, label) {
     closeTip();
     tip = document.createElement('div');
     tip.className = 'cv-tip';
-    tipFor = { chip: chip, p: p, sub: sub };
+    tipFor = { chip: chip, p: p, rid: rid, label: label };
     var row = document.createElement('div');
     row.className = 'cv-row';
     ['⭕', '🔺', '❌'].forEach(function (m) { row.appendChild(button(m, 'mark', m)); });
     row.appendChild(button('↩', 'undo', '', 'cv-s'));
+    row.appendChild(button('問', 'open', '', 'cv-s'));
     row.appendChild(button('⋯', 'edit', '', 'cv-s'));
     tip.appendChild(row);
-    var h = S.rec[pid(p, sub)] || [];
+    var h = S.rec[rid] || [];
     var hd = document.createElement('div');
     hd.className = 'cv-hist';
-    hd.textContent = (p.material ? p.material + ' ' : '') + chipLabel(p, sub, 0) +
+    hd.textContent = (p.title || '') + ' ' + label +
       (h.length ? '　' + h.slice(0, 5).map(function (e) { return e.m + e.d; }).join(' ') : '');
     tip.appendChild(hd);
     layer.appendChild(tip);
@@ -285,16 +279,19 @@
     var act = el.dataset.act;
     if (act === 'chip') {
       var p = findPin(el.dataset.pin);
-      if (p) openTip(el, p, el.dataset.sub || '');
+      if (p) openTip(el, p, el.dataset.rid, el.dataset.label);
       return;
     }
     if (!tipFor) return;
-    var tp = tipFor.p, sub = tipFor.sub, id = pid(tp, sub);
+    var tp = tipFor.p, id = tipFor.rid;
     if (act === 'mark') {
       var mark = el.dataset.val;
       S.rec[id] = [{ d: S.today, m: mark }].concat((S.rec[id] || []).filter(function (e) { return e.d !== S.today; }));
-      send({ t: 'mark', id: id, material: tp.material, number: tp.number, sub: sub, mark: mark });
+      send({ t: 'mark', id: id, pinId: tp.id, mark: mark });
       rebuild();
+    } else if (act === 'open') {
+      send({ t: 'openSlide', pinId: tp.id });
+      closeTip();
     } else if (act === 'undo') {
       send({ t: 'undo', id: id });
       closeTip();
@@ -374,68 +371,6 @@
         } catch (e) {}
       }, { capture: true, passive: false });
     });
-
-  // ---------------- 構造調査（開発用） ----------------
-
-  function sel(e) {
-    var s = e.tagName.toLowerCase();
-    if (e.id) s += '#' + e.id;
-    if (typeof e.className === 'string' && e.className.trim()) {
-      s += '.' + e.className.trim().split(/\s+/).slice(0, 3).join('.');
-    }
-    var da = [];
-    for (var i = 0; i < e.attributes.length; i++) {
-      var a = e.attributes[i];
-      if (/^data-|^aria-label$|^role$/.test(a.name)) da.push(a.name + '=' + String(a.value).slice(0, 30));
-    }
-    if (da.length) s += '[' + da.slice(0, 4).join(',') + ']';
-    return s;
-  }
-  function chain(e) {
-    var out = [];
-    for (var p = e; p && p !== document.documentElement && out.length < 6; p = p.parentElement) out.push(sel(p));
-    return out.join(' < ');
-  }
-  function dump() {
-    var o = {
-      url: location.origin + location.pathname + location.hash,
-      frame: window === window.top ? 'top' : 'child',
-      viewport: innerWidth + 'x' + innerHeight
-    };
-    o.counts = {};
-    ['img', 'canvas', 'svg', 'iframe', 'video', 'object'].forEach(function (t) {
-      o.counts[t] = document.getElementsByTagName(t).length;
-    });
-    o.iframes = Array.prototype.slice.call(document.getElementsByTagName('iframe'), 0, 10).map(function (f) {
-      try { var u = new URL(f.src, location.href); return u.origin + u.pathname; } catch (e) { return '?'; }
-    });
-    o.media = Array.prototype.slice.call(document.querySelectorAll('img,canvas,svg,object'))
-      .filter(function (e) { var r = e.getBoundingClientRect(); return r.width > 80 && r.height > 80; })
-      .slice(0, 15).map(function (e) {
-        var r = e.getBoundingClientRect(), s = mediaSrc(e, false) || '';
-        return {
-          el: chain(e),
-          rect: Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height),
-          src: /^blob:/.test(s) ? 'blob' : (/^data:/.test(s) ? 'data' : srcPath(s))
-        };
-      });
-    var re = /(例題|練習|問題|EXERCISES|演習|TRAINING|CHECK|発展|^\(\d+\)$|^（\d+）$|^\d{1,3}$)/;
-    var root = document.body || document.documentElement;
-    var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    var tx = [], n, total = 0;
-    while ((n = w.nextNode())) {
-      var v = (n.nodeValue || '').trim();
-      if (!v) continue;
-      total++;
-      if (tx.length < 40 && v.length <= 30 && re.test(v) && n.parentElement && !n.parentElement.closest('#cv-layer')) {
-        var pr = n.parentElement.getBoundingClientRect();
-        tx.push({ text: v, el: chain(n.parentElement), rect: Math.round(pr.left) + ',' + Math.round(pr.top) });
-      }
-    }
-    o.textNodes = total;
-    o.problemTexts = tx;
-    return o;
-  }
 
   // ---------------- 起動 ----------------
 
