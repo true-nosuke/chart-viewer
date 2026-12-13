@@ -1575,7 +1575,7 @@ class MainActivity : AppCompatActivity() {
     private val io by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
 
     private fun maybeAutoCheckUpdate() {
-        if (!prefs.autoUpdateCheck || CredentialStore.loadToken(this) == null) return
+        if (!prefs.autoUpdateCheck) return
         if (System.currentTimeMillis() - prefs.lastUpdateCheck < 12 * 3_600_000L) return
         checkUpdate(silent = true)
     }
@@ -1634,7 +1634,7 @@ class MainActivity : AppCompatActivity() {
         val hasToken = CredentialStore.loadToken(this) != null
         val items = arrayOf(
             "今すぐ確認",
-            "GitHub トークン（" + (if (hasToken) "設定済み" else "未設定") + "）",
+            "GitHub トークン（" + (if (hasToken) "設定済み" else "不要: リポジトリが公開のため") + "）",
             "起動時に自動で確認: " + onOff(prefs.autoUpdateCheck),
         )
         AlertDialog.Builder(this)
@@ -1659,7 +1659,8 @@ class MainActivity : AppCompatActivity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(TextView(this@MainActivity).apply {
-                text = "GitHub の Settings → Developer settings → Fine-grained tokens で、" +
+                text = "リポジトリが公開なら不要です。非公開に戻した場合だけ設定してください。\n" +
+                    "GitHub の Settings → Developer settings → Fine-grained tokens で、" +
                     "対象を chart-viewer だけ、権限を Contents: Read-only にしたトークンを作って貼り付けてください。" +
                     "端末内だけに暗号化して保存します。"
                 textSize = 13f

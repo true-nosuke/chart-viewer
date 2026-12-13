@@ -15,7 +15,7 @@ import java.net.URL
  * アプリ内アップデート。
  * GitHub Actions が push のたびに作るリリース（タグ "b<versionCode>"、APK 添付）を確認し、
  * 自分より新しければ APK をダウンロードしてインストール画面を出す。
- * リポジトリが private なので、読み取り専用の GitHub トークンが要る（端末内に暗号化して保存）。
+ * リポジトリは公開なのでトークン不要。非公開に戻した場合は読み取り専用トークンを設定する（端末内に暗号化して保存）。
  */
 object Updater {
     private const val REPO = "true-nosuke/chart-viewer"
@@ -40,7 +40,7 @@ object Updater {
                 200 -> {}
                 401 -> error("トークンが正しくありません（期限切れの可能性）")
                 403 -> error("GitHub に断られました（トークンの権限か回数制限）")
-                404 -> error(if (token.isNullOrBlank()) "トークンが未設定です" else "リリースが見つかりません（トークンの対象リポジトリを確認）")
+                404 -> return null // リリースがまだ無い（非公開リポジトリでトークンが無い場合もここ）
                 else -> error("GitHub の応答 ${c.responseCode}")
             }
             val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
