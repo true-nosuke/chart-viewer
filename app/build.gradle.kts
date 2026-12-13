@@ -20,8 +20,10 @@ android {
         applicationId = "jp.nosuke.chartviewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.5.0"
+        // CI では VERSION_CODE（実行番号+100）が入る。手元ビルドは 3
+        val ciCode = System.getenv("VERSION_CODE")?.toIntOrNull()
+        versionCode = ciCode ?: 3
+        versionName = "0.5." + (ciCode ?: 0)
     }
 
     signingConfigs {

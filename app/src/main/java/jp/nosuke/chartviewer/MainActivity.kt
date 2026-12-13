@@ -153,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         restoreTabs()
         applySettings()
+        maybeAutoCheckUpdate()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = handleBack()
@@ -1545,6 +1546,7 @@ class MainActivity : AppCompatActivity() {
             "起動時の指紋ロック: " + onOff(prefs.appLock),
             "オンライン保存（同期）: $syncStatus",
             "ログイン切れの記録",
+            "アップデート（現在 b${BuildConfig.VERSION_CODE}）…",
             "開発者設定（ページへの介入）…",
             "このアプリについて",
         )
@@ -1555,13 +1557,130 @@ class MainActivity : AppCompatActivity() {
                     0 -> toggleAppLock()
                     1 -> syncDialog()
                     2 -> loginLogDialog()
-                    3 -> developerDialog()
-                    4 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
+                    3 -> updateDialog()
+                    4 -> developerDialog()
+                    5 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
                         .setMessage("バージョン ${BuildConfig.VERSION_NAME}\n\nエスビューア（sviewer.jp）を表示する個人用ブラウザです。教材の取得・表示は公式サイトのまま行います。\n\n公式の書き込みは端末内に保存されている可能性があります。機種変更の際は、公式の本棚の「設定 → データの移行」も行ってください。")
                         .setPositiveButton("OK", null).show()
                 }
             }
             .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    // =====================================================================
+    // アプリ内アップデート（GitHub リリース）
+    // =====================================================================
+
+    private val io by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
+
+    private fun maybeAutoCheckUpdate() {
+        if (!prefs.autoUpdateCheck || CredentialStore.loadToken(this) == null) return
+        if (System.currentTimeMillis() - prefs.lastUpdateCheck < 12 * 3_600_000L) return
+        checkUpdate(silent = true)
+    }
+
+    private fun checkUpdate(silent: Boolean) {
+        val token = CredentialStore.loadToken(this)
+        if (!silent) toast("確認しています…")
+        io.execute {
+            val res = runCatching { Updater.latest(token) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                prefs.lastUpdateCheck = System.currentTimeMillis()
+                res.onFailure { if (!silent) toast("確認できませんでした: ${it.message}") }
+                res.onSuccess { r ->
+                    if (r == null || r.code <= BuildConfig.VERSION_CODE) {
+                        if (!silent) toast("最新です（b${BuildConfig.VERSION_CODE}）")
+                        return@onSuccess
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("新しいバージョン ${r.tag}")
+                        .setMessage("現在: b${BuildConfig.VERSION_CODE}\n\n" + r.notes.take(800))
+                        .setPositiveButton("更新する") { _, _ -> downloadAndInstall(r, token) }
+                        .setNegativeButton("あとで", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstall(r: Updater.Release, token: String?) {
+        if (!Updater.ensureInstallPermission(this)) {
+            suppressLockOnce = true
+            toast("「この提供元のアプリを許可」を ON にしてから、もう一度「更新する」を押してください")
+            return
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val dlg = AlertDialog.Builder(this).setTitle("ダウンロード中 ${r.tag}")
+            .setView(padded(bar)).setCancelable(false).show()
+        io.execute {
+            val res = runCatching { Updater.download(this, r, token) { p -> runOnUiThread { bar.progress = p } } }
+            runOnUiThread {
+                dlg.dismiss()
+                res.onSuccess { apk ->
+                    persistTabs()
+                    CookieManager.getInstance().flush()
+                    sync.flushIfDirty()
+                    suppressLockOnce = true
+                    Updater.install(this, apk)
+                }
+                res.onFailure { toast("ダウンロードできませんでした: ${it.message}") }
+            }
+        }
+    }
+
+    private fun updateDialog() {
+        val hasToken = CredentialStore.loadToken(this) != null
+        val items = arrayOf(
+            "今すぐ確認",
+            "GitHub トークン（" + (if (hasToken) "設定済み" else "未設定") + "）",
+            "起動時に自動で確認: " + onOff(prefs.autoUpdateCheck),
+        )
+        AlertDialog.Builder(this)
+            .setTitle("アップデート（現在 b${BuildConfig.VERSION_CODE}）")
+            .setItems(items) { _, i ->
+                when (i) {
+                    0 -> checkUpdate(silent = false)
+                    1 -> tokenDialog()
+                    2 -> { prefs.autoUpdateCheck = !prefs.autoUpdateCheck; updateDialog() }
+                }
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun tokenDialog() {
+        val input = EditText(this).apply {
+            hint = "github_pat_…"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "GitHub の Settings → Developer settings → Fine-grained tokens で、" +
+                    "対象を chart-viewer だけ、権限を Contents: Read-only にしたトークンを作って貼り付けてください。" +
+                    "端末内だけに暗号化して保存します。"
+                textSize = 13f
+            })
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("GitHub トークン")
+            .setView(padded(box))
+            .setPositiveButton("保存して確認") { _, _ ->
+                val t = input.text.toString().trim()
+                if (t.isEmpty()) { toast("トークンを貼り付けてください"); return@setPositiveButton }
+                CredentialStore.saveToken(this, t)
+                checkUpdate(silent = false)
+            }
+            .apply {
+                if (CredentialStore.loadToken(this@MainActivity) != null) setNeutralButton("削除") { _, _ ->
+                    CredentialStore.clearToken(this@MainActivity); toast("削除しました")
+                }
+            }
+            .setNegativeButton("キャンセル", null)
             .show()
     }
 

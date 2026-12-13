@@ -3,22 +3,59 @@ name: Build APK
 on:
   push:
     branches: [ main ]
-  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
+      # versionCode は実行番号から自動で増やす（アプリ内アップデートの新旧判定に使う）
+      - name: Set version
+        run: echo "VERSION_CODE=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
-        run: ./gradlew --no-daemon assembleDebug
+
+      # 固定の署名鍵（Secrets）があれば release を署名する。無ければデバッグ鍵で作るだけでリリースはしない
+      - name: Prepare signing key
+        if: env.HAS_KEY == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+
+      - name: Build APK
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/*.apk "out/chart-viewer-b${VERSION_CODE}.apk"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: chart-viewer-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: chart-viewer-apk
+          path: out/*.apk
+
+      # アプリはこのリリース（タグ b<versionCode>）を見てアップデートする
+      - name: Publish release
+        if: env.HAS_KEY == 'true' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          gh release create "b${VERSION_CODE}" out/*.apk \
+            --title "b${VERSION_CODE}" --notes "$MSG" --latest --target "$GITHUB_SHA"

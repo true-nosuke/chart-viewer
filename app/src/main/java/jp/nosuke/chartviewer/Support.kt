@@ -102,6 +102,15 @@ class AppPrefs(context: Context) {
         get() = sp.getString("resumeUrl", null)
         set(v) = sp.edit().putString("resumeUrl", v).apply()
 
+    /** 起動時に 12 時間おきにアップデートを確認する */
+    var autoUpdateCheck: Boolean
+        get() = sp.getBoolean("autoUpdateCheck", true)
+        set(v) = sp.edit().putBoolean("autoUpdateCheck", v).apply()
+
+    var lastUpdateCheck: Long
+        get() = sp.getLong("lastUpdateCheck", 0)
+        set(v) = sp.edit().putLong("lastUpdateCheck", v).apply()
+
     var appLock: Boolean
         get() = sp.getBoolean("appLock", false)
         set(v) = sp.edit().putBoolean("appLock", v).apply()
@@ -147,14 +156,34 @@ object CredentialStore {
         o.getString("id") to o.getString("pw")
     }.getOrNull()
 
+    // ---- GitHub トークン（アプリ内アップデート用）。同じ鍵で暗号化して端末内に保存 ----
+
+    private const val TOKEN_PREF = "gh_token"
+
+    fun saveToken(context: Context, token: String) {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        val enc = Base64.encodeToString(c.iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(c.doFinal(token.toByteArray()), Base64.NO_WRAP)
+        context.getSharedPreferences(TOKEN_PREF, Context.MODE_PRIVATE).edit().putString("v", enc).apply()
+    }
+
+    fun loadToken(context: Context): String? = runCatching {
+        val enc = context.getSharedPreferences(TOKEN_PREF, Context.MODE_PRIVATE).getString("v", null) ?: return null
+        val (iv, ct) = enc.split(":").map { Base64.decode(it, Base64.NO_WRAP) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        String(c.doFinal(ct))
+    }.getOrNull()
+
+    fun clearToken(context: Context) =
+        context.getSharedPreferences(TOKEN_PREF, Context.MODE_PRIVATE).edit().clear().apply()
+
     fun has(context: Context) =
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).contains("v")
 
     fun clear(context: Context) {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().clear().apply()
-        runCatching {
-            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS)
-        }
     }
 }
 
