@@ -600,6 +600,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 公式が新しいウィンドウで開こうとした URL。
+     * 本棚・紙面・スライドはアプリのタブで開く（§4.2）。それ以外（ログインの途中など）は v0.4 と同じく今のタブで開く。
+     */
+    private fun openFromPopup(url: String, source: Tab) {
+        when (Urls.parse(url).kind) {
+            Kind.SHELF, Kind.VIEWER, Kind.SLIDE -> routeOpen(url, source)
+            else -> {
+                val uri = Uri.parse(url)
+                if (uri.scheme == "http" || uri.scheme == "https") {
+                    if (Domains.allowed(uri.host)) loadInTab(source, url) else openExternal(uri)
+                } else handleNavigation(uri)
+            }
+        }
+    }
+
     private fun closeTab(tab: Tab) {
         if (tabs.size == 1) {
             tab.state.customTitle = false
@@ -757,7 +773,7 @@ class MainActivity : AppCompatActivity() {
                     done = true
                     temp.stopLoading()
                     temp.post { runCatching { temp.destroy() } }
-                    routeOpen(url, tab)
+                    openFromPopup(url, tab)
                 }
                 temp.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
@@ -826,7 +842,10 @@ class MainActivity : AppCompatActivity() {
             refreshChip(tab)
             return
         }
-        if (Domains.isSviewer(Uri.parse(url).host)) onLoggedInPage(tab, url)
+        // ログイン完了とみなすのは本棚・紙面・スライドが表示されたときだけ。
+        // Google → Cognito → sviewer.jp の戻り（?code= 付き）の途中では何もしない（ここで割り込むとログインが壊れる）
+        val isCallback = Uri.parse(url).getQueryParameter("code") != null
+        if (!isCallback && loc.kind in setOf(Kind.SHELF, Kind.VIEWER, Kind.SLIDE)) onLoggedInPage(tab, loc)
 
         val book = loc.bookId
         val code = loc.code
@@ -877,12 +896,15 @@ class MainActivity : AppCompatActivity() {
         if (prefs.layerModify && prefs.googleAutoLogin) tryGoogleLogin(tab.web)
     }
 
-    private fun onLoggedInPage(tab: Tab, url: String) {
+    private fun onLoggedInPage(tab: Tab, loc: Loc) {
         if (prefs.loggedInSince == 0L) prefs.loggedInSince = System.currentTimeMillis()
         loginBanner.visibility = View.GONE
         val resume = prefs.resumeUrl ?: return
         prefs.resumeUrl = null
-        if (Urls.screenKey(resume) != Urls.screenKey(url)) tab.web.post { tab.web.loadUrl(resume) }
+        // ログイン後に公式が本棚を出したときだけ、切れる前のページへ戻す（少し待って公式の処理を終わらせる）
+        if (loc.kind == Kind.SHELF && Urls.parse(resume).kind != Kind.SHELF) {
+            tab.web.postDelayed({ tab.web.loadUrl(resume) }, 1500)
+        }
         // ほかにログイン画面のまま止まっているタブも読み込み直す
         tabs.filter { it !== tab && it.loaded && it.loc.kind == Kind.LOGIN }.forEach { it.web.loadUrl(it.state.url) }
     }
