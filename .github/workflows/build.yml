@@ -52,10 +52,10 @@ jobs:
 
       # アプリはこのリリース（タグ b<versionCode>）を見てアップデートする
       - name: Publish release
-        if: env.HAS_KEY == 'true' && github.event_name == 'push'
+        if: env.HAS_KEY == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          MSG: ${{ github.event.head_commit.message }}
+          MSG: ${{ github.event.head_commit.message || '手動ビルド' }}
         run: |
           gh release create "b${VERSION_CODE}" out/*.apk \
             --title "b${VERSION_CODE}" --notes "$MSG" --latest --target "$GITHUB_SHA"
