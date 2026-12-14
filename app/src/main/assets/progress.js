@@ -18,6 +18,7 @@
   var nodes = {};          // pinId -> { el, pin, anchor, at }
   var layer = null, tip = null, tipFor = null;
   var down = null, lastPlace = 0;
+  var lastTapNote = 'まだ押していない';
 
   var CSS =
     '#cv-layer .cv-pin{position:fixed;left:0;top:0;display:flex;gap:3px;pointer-events:auto;will-change:transform}' +
@@ -49,6 +50,9 @@
       rebuild();
     } else if (m.t === 'mode') {
       S.pinMode = !!m.pinMode;
+    } else if (m.t === 'diag') {
+      var d; try { d = diag(); } catch (e) { d = { error: String(e) }; }
+      send({ t: 'diag', data: d });
     }
   }
 
@@ -138,6 +142,8 @@
         e = list[i];
         if (srcPath(mediaSrc(e, computed)) === d.src) return e;
       }
+      // 画像のアドレスが変わる紙面（解像度違いなど）でも、同じページなら同じ順番の要素を使う
+      if (p.page === pageKey() && list[d.idx]) return list[d.idx];
       return null;
     }
     if (d.attr) {
@@ -462,15 +468,37 @@
     }
     var cy = r.top + r.height / 2;
     var a = largestMediaAt(r.left + r.width / 2, cy, t);
-    if (!a) return;
+    if (!a) { lastTapNote = '押した場所の下に紙面の画像が見つからない（' + t.tagName + '）'; return; }
     var ar = a.getBoundingClientRect();
-    if (ar.width < 80 || ar.height < 80) return;
+    if (ar.width < 80 || ar.height < 80) { lastTapNote = '下の画像が小さすぎる'; return; }
+    lastTapNote = '送信: ' + a.tagName + ' ' + Math.round(ar.width) + 'x' + Math.round(ar.height) + ' 上の ' + t.tagName;
     var d = describe(a);
     d.align = 'right';
     send({
       t: 'tap', url: cleanUrl(), page: pageKey(), anchor: d,
       x: (r.left - ar.left) / ar.width, y: (cy - ar.top) / ar.height
     });
+  }
+
+  // ---------------- 診断（なぜ表示されないかを調べる） ----------------
+
+  function diag() {
+    var media = Array.prototype.slice.call(document.querySelectorAll('img,canvas,svg,video'))
+      .map(function (e) { var r = e.getBoundingClientRect(); return { e: e, a: r.width * r.height, r: r }; })
+      .filter(function (x) { return x.a > 10000; })
+      .sort(function (a, b) { return b.a - a.a; }).slice(0, 4)
+      .map(function (x) {
+        var s = mediaSrc(x.e, false) || '';
+        return x.e.tagName + ' ' + Math.round(x.r.width) + 'x' + Math.round(x.r.height) + ' ' +
+          (/^blob:/.test(s) ? 'blob' : /^data:/.test(s) ? 'data' : srcPath(s));
+      });
+    var shown = 0, found = 0;
+    for (var k in nodes) { if (nodes[k].anchor) found++; if (nodes[k].el.style.display !== 'none') shown++; }
+    return {
+      url: location.pathname + location.hash, frame: window === window.top ? 'top' : 'iframe',
+      pins: S.pins.length, anchorFound: found, shown: shown, linkChips: Object.keys(vnodes).length,
+      iframes: document.getElementsByTagName('iframe').length, media: media, lastTap: lastTapNote
+    };
   }
 
   // ---------------- 起動 ----------------

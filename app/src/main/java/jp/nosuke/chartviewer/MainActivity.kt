@@ -77,8 +77,6 @@ class MainActivity : AppCompatActivity() {
         /** 層B: ページを最後に押した位置（直後にスライドが開いたら、その問題のボタンとして覚える） */
         var lastTap: JSONObject? = null
         var lastTapAt = 0L
-        /** ダブルタップで閉じる判定用 */
-        var lastChipTapAt = 0L
 
         val url: String get() = (if (loaded) web.url else null)?.takeIf { !it.startsWith("about:") } ?: state.url
         val loc: Loc get() = Urls.parse(url)
@@ -108,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lockOverlay: FrameLayout
     private lateinit var confetti: ConfettiView
     private val closedTabs = ArrayDeque<TabState>()
+    private var lastLearnNote = "まだなし"
+    private var diagResults: org.json.JSONArray? = null
 
     private val tabs = mutableListOf<Tab>()
     private var current = 0
@@ -252,8 +252,7 @@ class MainActivity : AppCompatActivity() {
         more.setOnClickListener { showMenu(it) }
         val actions = mutableListOf(
             toolButton("🔍", "番号ジャンプ") { jumpBoard() },
-            toolButton("☆", "ブックマークに追加") { addBookmarkDialog() },
-            toolButton("≡", "ブックマーク一覧") { bookmarkListDialog() },
+            toolButton("🔖", "しおり") { shioriDialog() },
             panelButton, reviewButton,
         )
         if (prefs.layerOverlay) {
@@ -495,17 +494,18 @@ class MainActivity : AppCompatActivity() {
         val tab = Tab(state, chip)
         tab.web = createWebView(tab)
         webContainer.addView(tab.web, 0, matchParent())
-        chip.setOnClickListener {
-            val now = System.currentTimeMillis()
-            if (now - tab.lastChipTapAt < 350 && tabs.indexOf(tab) == current) {
-                tab.lastChipTapAt = 0
-                closeTabWithUndo(tab)
-            } else {
-                tab.lastChipTapAt = now
-                selectTab(tabs.indexOf(tab))
+        // 1回目のタップで選択、ダブルタップで閉じる、長押しでメニュー（タッチの時刻で判定するので処理の重さに左右されない）
+        val gestures = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: android.view.MotionEvent) = true
+            override fun onSingleTapUp(e: android.view.MotionEvent): Boolean {
+                if (tabs.indexOf(tab) != current) selectTab(tabs.indexOf(tab)); return true
             }
-        }
-        chip.setOnLongClickListener { tabMenu(tab, it); true }
+            override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                if (tabs.contains(tab)) closeTabWithUndo(tab); return true
+            }
+            override fun onLongPress(e: android.view.MotionEvent) { if (tabs.contains(tab)) tabMenu(tab, chip) }
+        })
+        chip.setOnTouchListener { _, ev -> gestures.onTouchEvent(ev) }
         tabStrip.addView(chip, tabStrip.indexOfChild(addTabChip), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { marginEnd = 4.dp() })
@@ -660,10 +660,12 @@ class MainActivity : AppCompatActivity() {
      */
     private fun learnIconPin(source: Tab, book: String, code: String) {
         if (!prefs.layerOverlay || Codes.split(code) == null) return
-        val tap = source.lastTap ?: return
-        if (System.currentTimeMillis() - source.lastTapAt > 4000) return
+        val tap = source.lastTap ?: run { lastLearnNote = "${Codes.label(book, code)}: 直前のタップ情報なし"; return }
+        val age = System.currentTimeMillis() - source.lastTapAt
+        if (age > 4000) { lastLearnNote = "${Codes.label(book, code)}: タップから ${age / 1000} 秒経っていた"; return }
         source.lastTap = null
-        if (store.livePins().any { it.number == code }) return
+        if (store.livePins().any { it.number == code }) { lastLearnNote = "${Codes.label(book, code)}: 既にボタンあり"; return }
+        lastLearnNote = "${Codes.label(book, code)}: ボタンを作成"
         store.putPin(Pin(
             UUID.randomUUID().toString(), book, code, listOf(""),
             tap.optString("url"), tap.optString("page"),
@@ -910,6 +912,12 @@ class MainActivity : AppCompatActivity() {
             Kind.SLIDE -> if (book != null && code != null && Codes.split(code) != null) {
                 store.learn(book, code)
                 prefs.touchCode(book, code)
+                // 同じタブの中で紙面 → スライドに移った場合も、押したアイコンを覚える
+                val prev = tab.screens.lastOrNull()?.let { Urls.parse(it) }
+                if (prev?.kind == Kind.VIEWER && prev.bookId == book) {
+                    prev.printPage?.let { store.putCodePage(code, book, it) }
+                    learnIconPin(tab, book, code)
+                }
             }
             Kind.VIEWER -> {
                 book?.let { prefs.touchBook(it) }
@@ -1052,11 +1060,33 @@ class MainActivity : AppCompatActivity() {
         val display = TextView(this).apply {
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(0xFF10264D.toInt())
+            setTextColor(themeTextColor())
             setPadding(4.dp(), 10.dp(), 4.dp(), 6.dp())
         }
         val subLabel = TextView(this).apply { textSize = 15f; setPadding(8.dp(), 0, 8.dp(), 0) }
+        val shioriRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         lateinit var dialog: AlertDialog
+
+        // 番号を入れるとテンキーの下に公式のスライド（問題）を小さく表示する
+        val previewHint = TextView(this).apply {
+            text = "番号を入れると、ここに問題が出ます"
+            textSize = 13f
+            setPadding(2.dp(), 8.dp(), 0, 4.dp())
+        }
+        var preview: WebView? = null
+        var previewCode = ""
+        val previewTask = Runnable {
+            val n = digits.toString().toIntOrNull()
+            val prefix = store.prefixFor(book)
+            val w = preview
+            if (n == null || prefix == null || w == null) return@Runnable
+            val code = Codes.build(prefix, letter, n)
+            if (code == previewCode) return@Runnable
+            previewCode = code
+            previewHint.text = "プレビュー: " + Codes.label(book, code)
+            w.visibility = View.VISIBLE
+            w.loadUrl(Urls.slide(book, code))
+        }
 
         fun refresh() {
             bookRow.removeAllViews()
@@ -1077,6 +1107,26 @@ class MainActivity : AppCompatActivity() {
             display.text = "${Books.short(book)}  $tyName  ${digits.ifEmpty { "—" }}" +
                 if (pick && subs >= 2) "  (1)〜($subs)" else ""
             subLabel.text = if (subs >= 2) "小問 $subs" else "小問なし"
+
+            // 選んだ教材のしおり（あるものだけ）
+            shioriRow.removeAllViews()
+            if (!pick) {
+                val hs = store.shioriOf(book)
+                if (hs.any { it != null }) {
+                    shioriRow.addView(TextView(this).apply { text = "しおり"; textSize = 13f; setPadding(2.dp(), 8.dp(), 0, 0) })
+                    val sr = row()
+                    hs.forEachIndexed { i, h ->
+                        if (h != null) sr.addView(colorChip("p.${h.page}", shioriColors[i]) {
+                            dialog.dismiss(); routeOpen(Urls.viewer(book, h.page), currentTab)
+                        })
+                    }
+                    shioriRow.addView(hScroll(sr))
+                }
+            }
+
+            display.removeCallbacks(previewTask)
+            if (digits.isEmpty()) { preview?.visibility = View.GONE; previewCode = ""; previewHint.text = "番号を入れると、ここに問題が出ます" }
+            else display.postDelayed(previewTask, 700)
         }
 
         fun submit() {
@@ -1122,6 +1172,10 @@ class MainActivity : AppCompatActivity() {
             })
         }
         box.addView(pad)
+        box.addView(previewHint)
+        val pv = previewWebView()
+        preview = pv
+        box.addView(pv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 300.dp()))
 
         if (pick) {
             val sr = row().apply { setPadding(0, 8.dp(), 0, 0) }
@@ -1139,6 +1193,7 @@ class MainActivity : AppCompatActivity() {
                     })
                 }
             }
+            box.addView(shioriRow)
             val recent = prefs.recentCodes.mapNotNull { s -> s.split("|").takeIf { it.size == 2 } }
             if (recent.isNotEmpty()) {
                 box.addView(TextView(this).apply { text = "最近開いた問題"; textSize = 13f; setPadding(2.dp(), 8.dp(), 0, 0) })
@@ -1153,7 +1208,35 @@ class MainActivity : AppCompatActivity() {
             .setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("閉じる", null)
             .create()
+        dialog.setOnDismissListener {
+            display.removeCallbacks(previewTask)
+            preview?.let { w -> (w.parent as? ViewGroup)?.removeView(w); w.destroy() }
+            preview = null
+        }
         dialog.show()
+    }
+
+    /** 番号ジャンプのプレビュー用。公式のスライドをそのまま表示するだけ（新しいウィンドウ・外部遷移はしない） */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun previewWebView() = WebView(this).apply {
+        visibility = View.GONE
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportMultipleWindows(false)
+        settings.javaScriptCanOpenWindowsAutomatically = false
+        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                !Domains.isSviewer(request.url.host)
+        }
+    }
+
+    private fun themeTextColor(): Int {
+        val tv = TypedValue()
+        theme.resolveAttribute(android.R.attr.textColorPrimary, tv, true)
+        return if (tv.resourceId != 0) ContextCompat.getColor(this, tv.resourceId) else tv.data
     }
 
     private fun openProblem(bookId: String, code: String) {
@@ -1417,6 +1500,7 @@ class MainActivity : AppCompatActivity() {
             }
             "undo" -> { store.undoMark(m.optString("id")); broadcastProgress(); refreshBars() }
             "pinEdit" -> store.pins[m.optString("pinId")]?.let { editPin(it) }
+            "diag" -> diagResults?.put(m.optJSONObject("data") ?: JSONObject())
             "openSlide" -> {
                 val p = store.pins[m.optString("pinId")]
                 val code = m.optString("code")
@@ -1491,84 +1575,100 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =====================================================================
-    // ブックマーク（§4.4）
+    // しおり（教材ごとに5色。紙面の見開きに挟む）
     // =====================================================================
 
-    private fun addBookmarkDialog(existing: Bookmark? = null) {
-        val t = currentTab ?: return
+    private val shioriColors = intArrayOf(
+        0xFFE53935.toInt(), 0xFFFB8C00.toInt(), 0xFFFDD835.toInt(), 0xFF43A047.toInt(), 0xFF1E88E5.toInt(),
+    )
+    private val shioriNames = arrayOf("赤", "橙", "黄", "緑", "青")
+
+    /** 色付きのチップ（しおり用） */
+    private fun colorChip(label: String, color: Int, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 15f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(14.dp(), 8.dp(), 14.dp(), 8.dp())
+        setTextColor(if (color == shioriColors[2]) 0xFF3A3000.toInt() else Color.WHITE)
+        background = GradientDrawable().apply { cornerRadius = 18.dp().toFloat(); setColor(color) }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { setMargins(0, 4.dp(), 6.dp(), 4.dp()) }
+        setOnClickListener { onClick() }
+    }
+
+    /** 今のタブで「挟む」先の見開き。紙面ならそのページ、問題ならその問題の紙面 */
+    private fun shioriTarget(t: Tab): Pair<String, Int>? {
         val loc = t.loc
-        val label = existing?.material ?: when (loc.kind) {
-            Kind.VIEWER -> Books.short(loc.bookId) + (loc.printPage?.let { " p.$it" } ?: "")
-            Kind.SLIDE -> loc.code?.let { Codes.label(loc.bookId, it) } ?: Books.short(loc.bookId)
-            Kind.SHELF -> "本棚"
-            else -> t.state.title
-        }
-        val memo = EditText(this).apply {
-            hint = "メモ（任意）"
-            setText(existing?.memo ?: "")
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (existing == null) "☆ $label" else "編集: $label")
-            .setView(padded(memo))
-            .setPositiveButton("保存") { _, _ ->
-                val b = existing ?: Bookmark(
-                    UUID.randomUUID().toString(), label, "", "", t.url, 0,
-                    bookId = loc.bookId.orEmpty(),
-                    code = if (loc.kind == Kind.SLIDE) loc.code.orEmpty() else "",
-                    page = if (loc.kind == Kind.VIEWER) loc.printPage ?: 0 else 0,
-                )
-                b.memo = memo.text.toString().trim()
-                store.putBookmark(b)
-                toast("保存しました")
+        val book = loc.bookId ?: return null
+        return when (loc.kind) {
+            Kind.VIEWER -> loc.printPage?.let { book to it }
+            Kind.SLIDE -> {
+                val code = loc.code
+                val cp = code?.let { store.codePages[it] }?.takeIf { !it.deleted }
+                if (cp != null) book to cp.page
+                else tabs.firstOrNull { it.state.id == t.originTabId }?.loc
+                    ?.takeIf { it.kind == Kind.VIEWER && it.bookId == book }?.printPage?.let { book to it }
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
-    private fun bookmarkUrl(b: Bookmark): String = when {
-        b.bookId.isNotBlank() && b.code.isNotBlank() -> Urls.slide(b.bookId, b.code)
-        b.bookId.isNotBlank() && b.page > 0 -> Urls.viewer(b.bookId, b.page)
-        else -> b.url
-    }
-
-    private fun bookmarkLabel(b: Bookmark) =
-        listOf(b.material, b.number).filter { it.isNotBlank() }.joinToString("  ") +
-            if (b.memo.isNotBlank()) "\n　${b.memo}" else ""
-
-    private fun bookmarkListDialog() {
-        val list = store.liveBookmarks()
-            .sortedWith(compareBy({ it.bookId.ifBlank { "~" } }, { it.page }, { it.code }, { it.material }))
-        if (list.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("ブックマーク")
-                .setMessage("まだありません。☆ で表示中のページや問題を保存できます。")
-                .setPositiveButton("OK", null).show()
-            return
+            else -> null
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("ブックマーク（長押しで編集）")
-            .setItems(list.map { bookmarkLabel(it) }.toTypedArray()) { _, i -> routeOpen(bookmarkUrl(list[i]), currentTab) }
+    }
+
+    private fun shioriDialog(initBook: String? = null) {
+        val t = currentTab ?: return
+        val target = shioriTarget(t)
+        var book = initBook ?: target?.first ?: currentBookId() ?: prefs.recentBooks.firstOrNull() ?: Books.list.first().id
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16.dp(), 4.dp(), 16.dp(), 8.dp()) }
+        lateinit var dialog: AlertDialog
+
+        fun build() {
+            box.removeAllViews()
+            val br = row()
+            (prefs.recentBooks + Books.list.map { it.id }).distinct().filter { Books.find(it) != null }.forEach { id ->
+                br.addView(chip(Books.short(id), id == book) { book = id; build() })
+            }
+            box.addView(hScroll(br))
+            val here = target?.takeIf { it.first == book }?.second
+            box.addView(TextView(this).apply {
+                textSize = 14f
+                setPadding(2.dp(), 8.dp(), 0, 6.dp())
+                text = when {
+                    here != null && t.loc.kind == Kind.SLIDE -> "この問題の紙面: p.$here–${here + 1}"
+                    here != null -> "表示中: p.$here–${here + 1}"
+                    t.loc.kind == Kind.SLIDE && t.loc.bookId == book -> "この問題の紙面ページがまだ分かりません（紙面から問題を開くと覚えます）"
+                    else -> "この教材の紙面を開くと、そのページに挟めます"
+                }
+            })
+            store.shioriOf(book).forEachIndexed { i, h ->
+                val r = row().apply { setPadding(0, 2.dp(), 0, 2.dp()) }
+                r.addView(colorChip(shioriNames[i], shioriColors[i]) {
+                    if (h != null) { dialog.dismiss(); routeOpen(Urls.viewer(book, h.page), t) }
+                    else if (here != null) { store.putShiori(book, i, here); toast("${shioriNames[i]}のしおりを p.$here に挟みました"); build() }
+                })
+                r.addView(TextView(this).apply {
+                    text = h?.let { "p.${it.page}–${it.page + 1}" } ?: "（空き）"
+                    textSize = 15f
+                    setPadding(8.dp(), 0, 8.dp(), 0)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (h != null) r.addView(chip("開く") { dialog.dismiss(); routeOpen(Urls.viewer(book, h.page), t) })
+                if (here != null && h?.page != here) {
+                    r.addView(chip(if (h == null) "ここに挟む" else "挟み直す") {
+                        store.putShiori(book, i, here)
+                        toast("${shioriNames[i]}のしおりを p.$here に挟みました")
+                        build()
+                    })
+                }
+                if (h != null) r.addView(chip("外す") { store.removeShiori(book, i); build() })
+                box.addView(r)
+            }
+        }
+        build()
+        dialog = AlertDialog.Builder(this)
+            .setTitle("しおり")
+            .setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("閉じる", null)
             .create()
-        dialog.setOnShowListener {
-            dialog.listView.setOnItemLongClickListener { _, _, i, _ ->
-                dialog.dismiss()
-                bookmarkActions(list[i])
-                true
-            }
-        }
         dialog.show()
-    }
-
-    private fun bookmarkActions(b: Bookmark) {
-        AlertDialog.Builder(this)
-            .setTitle(bookmarkLabel(b).lines().first())
-            .setItems(arrayOf("メモを編集", "共有", "削除")) { _, i ->
-                when (i) {
-                    0 -> addBookmarkDialog(b)
-                    1 -> shareText(b.material + "\n" + bookmarkUrl(b))
-                    2 -> { store.deleteBookmark(b.id); toast("削除しました") }
-                }
-            }.show()
     }
 
     private fun shareText(text: String) {
@@ -1588,6 +1688,7 @@ class MainActivity : AppCompatActivity() {
         m.add(0, 1, 0, "タブ名を変更")
         m.add(0, 2, 1, "タブを閉じる")
         m.add(0, 3, 2, "進捗一覧")
+        m.add(0, 12, 2, "しおり")
         m.add(0, 4, 3, "このページを共有")
         m.add(0, 5, 4, "再読み込み")
         m.add(0, 6, 5, "本棚へ")
@@ -1601,6 +1702,7 @@ class MainActivity : AppCompatActivity() {
                 1 -> tab?.let { renameTabDialog(it) }
                 2 -> tab?.let { closeTab(it) }
                 3 -> progressListDialog()
+                12 -> shioriDialog()
                 4 -> tab?.let { shareText("${it.state.title}\n${it.url}") }
                 5 -> tab?.web?.reload()
                 6 -> routeOpen(Urls.SHELF, tab)
@@ -1833,12 +1935,49 @@ class MainActivity : AppCompatActivity() {
             items += ("　数研アカウントのID・パスワード（" + (if (CredentialStore.has(this)) "登録済み" else "未登録") + "）") to { credentialsDialog() }
             items += ("　数研アカウントで自動入力: " + onOff(prefs.autoLogin)) to { toggleAutoLogin() }
         }
+        if (prefs.layerOverlay) items += "紙面ボタンの診断（表示されないとき）" to { diagDialog() }
         items += "ログアウト（Cookie削除）" to { logoutDialog() }
         AlertDialog.Builder(this)
             .setTitle("開発者設定")
             .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
             .setNegativeButton("閉じる", null)
             .show()
+    }
+
+    /** 紙面に記録が出ないときの手がかり。結果をコピーして送ってもらう */
+    private fun diagDialog() {
+        val t = currentTab ?: return
+        val arr = org.json.JSONArray()
+        diagResults = arr
+        val req = JSONObject().put("t", "diag").toString()
+        t.proxies.toList().forEach { post(it, req) }
+        toast("調べています…")
+        root.postDelayed({
+            diagResults = null
+            val loc = t.loc
+            val book = loc.bookId
+            val sb = StringBuilder()
+            sb.append("アプリ b${BuildConfig.VERSION_CODE} / 層B ${onOff(prefs.layerOverlay)}\n")
+            sb.append("document-start ${WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)} / ")
+            sb.append("通信 ${WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)}\n")
+            sb.append("画面 ${loc.kind} ${Books.short(book)} p.${loc.printPage}\n")
+            sb.append("スクリプトが動いているフレーム ${t.proxies.size}\n")
+            sb.append("保存済みボタン（この教材） ${store.livePins().count { it.material == book }}\n")
+            sb.append("最後の学習: $lastLearnNote\n")
+            sb.append("最後のタップ: " + (if (t.lastTapAt > 0) "${(System.currentTimeMillis() - t.lastTapAt) / 1000} 秒前" else "なし") + "\n")
+            for (i in 0 until arr.length()) sb.append("\n[フレーム${i + 1}] ").append(arr.optJSONObject(i)?.toString(1) ?: "")
+            val text = sb.toString()
+            AlertDialog.Builder(this)
+                .setTitle("紙面ボタンの診断")
+                .setMessage(text.take(3500))
+                .setPositiveButton("コピー") { _, _ ->
+                    getSystemService(android.content.ClipboardManager::class.java)
+                        ?.setPrimaryClip(android.content.ClipData.newPlainText("diag", text))
+                    toast("コピーしました")
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
+        }, 1500)
     }
 
     private fun confirmLayer(name: String, isOn: Boolean, action: () -> Unit) {

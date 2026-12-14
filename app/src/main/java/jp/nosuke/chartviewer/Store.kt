@@ -29,6 +29,11 @@ data class Bookmark(
 /** v0.5: 問題コード → 紙面の見開き（左ページの印刷ページ番号） */
 class CodePage(val code: String, var bookId: String, var page: Int, var updatedAt: Long, var deleted: Boolean = false)
 
+/** しおり。教材ごとに5色（slot 0〜4）、紙面の見開き（左ページの印刷ページ番号）に挟む */
+class Shiori(val bookId: String, val slot: Int, var page: Int, var updatedAt: Long, var deleted: Boolean = false) {
+    val key get() = "$bookId#$slot"
+}
+
 /** v0.5: 教材ごとに学習した問題コードの接頭辞と種別の文字 */
 class Learned(val bookId: String, var prefix: String, val letters: MutableSet<String>, var updatedAt: Long)
 
@@ -94,6 +99,7 @@ class Store(context: Context) {
     val codePages = LinkedHashMap<String, CodePage>()
     val subCounts = LinkedHashMap<String, Pair<Int, Long>>()
     val learned = LinkedHashMap<String, Learned>()
+    val shiori = LinkedHashMap<String, Shiori>()
 
     var tabs: MutableList<TabState> = mutableListOf()
     var activeTab = 0
@@ -295,6 +301,22 @@ class Store(context: Context) {
             .map { Codes.build(prefix, letter, it) }.filter { it !in mapped }
     }
 
+    // ---------- しおり ----------
+
+    /** 教材の5色のしおり（無い色は null） */
+    fun shioriOf(bookId: String): List<Shiori?> =
+        (0 until 5).map { i -> shiori["$bookId#$i"]?.takeIf { !it.deleted } }
+
+    fun putShiori(bookId: String, slot: Int, page: Int) {
+        shiori["$bookId#$slot"] = Shiori(bookId, slot, page, System.currentTimeMillis())
+        save()
+    }
+
+    fun removeShiori(bookId: String, slot: Int) {
+        shiori["$bookId#$slot"]?.let { it.deleted = true; it.updatedAt = System.currentTimeMillis() }
+        save()
+    }
+
     /** 今日 ⭕ を付けた数（演出用） */
     fun todayOkCount(): Int {
         val today = java.time.LocalDate.now().toString()
@@ -404,6 +426,12 @@ class Store(context: Context) {
                     .put("letters", JSONArray(l.letters.toList())).put("updatedAt", l.updatedAt))
             }
         })
+        root.put("shiori", JSONArray().apply {
+            shiori.values.forEach { h ->
+                put(JSONObject().put("bookId", h.bookId).put("slot", h.slot).put("page", h.page)
+                    .put("updatedAt", h.updatedAt).put("deleted", h.deleted))
+            }
+        })
         root.put("session", JSONObject().apply {
             put("updatedAt", sessionUpdatedAt)
             put("active", activeTab)
@@ -493,6 +521,11 @@ class Store(context: Context) {
                 MutableList(arr.length()) { arr.optString(it) }.toMutableSet(), o.optLong("updatedAt"))
             val cur = learned[l.bookId]
             if (cur == null || l.updatedAt > cur.updatedAt) { learned[l.bookId] = l; changed += "learned" }
+        }
+        root.optJSONArray("shiori")?.forEachObject { o ->
+            val h = Shiori(o.getString("bookId"), o.optInt("slot"), o.optInt("page"), o.optLong("updatedAt"), o.optBoolean("deleted"))
+            val cur = shiori[h.key]
+            if (cur == null || h.updatedAt > cur.updatedAt) { shiori[h.key] = h; changed += "shiori" }
         }
         root.optJSONObject("session")?.let { s ->
             val at = s.optLong("updatedAt")
