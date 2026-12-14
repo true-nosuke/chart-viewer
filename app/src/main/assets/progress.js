@@ -403,8 +403,18 @@
             return;
           }
           if (S.pinMode) { handlePinMode(ev, type); return; }
-          if (type === 'pointerdown' && tip) closeTip();
-          if (type === 'click') reportTap(ev);
+          if (type === 'pointerdown') {
+            if (tip) closeTip();
+            var p0 = point(ev);
+            tapDown = p0 ? { x: p0.x, y: p0.y, t: Date.now() } : null;
+          } else if (type === 'pointerup' && tapDown) {
+            // ページ側が click を止めていても拾えるよう、指を離した時点で「タップ」と判定する
+            var p1 = point(ev);
+            if (p1 && Math.abs(p1.x - tapDown.x) + Math.abs(p1.y - tapDown.y) < 12 && Date.now() - tapDown.t < 700) {
+              reportTapAt(ev, p1.x, p1.y);
+            }
+            tapDown = null;
+          }
         } catch (e) {}
       }, { capture: true, passive: false });
     });
@@ -458,25 +468,31 @@
     });
   }
 
-  /** ページを押したとき、押した要素の位置をアプリに伝える。直後にスライドが開いたら、その問題のボタンとして覚える */
-  function reportTap(ev) {
+  /**
+   * ページを押したとき、押した位置をアプリに伝える。直後にスライドが開いたら、その問題のボタンとして覚える。
+   * 問題アイコンは canvas に描かれているので、押した点そのものを「紙面（canvas）に対する位置」で送る。
+   * 記録はその点の少し左に、右端をそろえて出す。
+   */
+  var tapDown = null;
+  function reportTapAt(ev, x, y) {
     var t = ev.target;
-    if (!t || !t.getBoundingClientRect) return;
-    var r = t.getBoundingClientRect();
-    if (r.width > 160 || r.height > 160 || r.width === 0) {
-      r = { left: ev.clientX - 12, top: ev.clientY - 12, width: 24, height: 24 };
-    }
-    var cy = r.top + r.height / 2;
-    var a = largestMediaAt(r.left + r.width / 2, cy, t);
-    if (!a) { lastTapNote = '押した場所の下に紙面の画像が見つからない（' + t.tagName + '）'; return; }
+    var a = largestMediaAt(x, y, null);
+    if (!a) { lastTapNote = '押した場所の下に紙面（canvas/画像）が見つからない（' + (t && t.tagName) + '）'; return; }
     var ar = a.getBoundingClientRect();
-    if (ar.width < 80 || ar.height < 80) { lastTapNote = '下の画像が小さすぎる'; return; }
-    lastTapNote = '送信: ' + a.tagName + ' ' + Math.round(ar.width) + 'x' + Math.round(ar.height) + ' 上の ' + t.tagName;
+    if (ar.width < 80 || ar.height < 80) { lastTapNote = '下の紙面が小さすぎる'; return; }
+    // 押したのが小さな DOM 要素ならその左端、canvas 上ならアイコンの幅ぶん（約16px）左
+    var left = x - 16;
+    if (t && t !== a && t.getBoundingClientRect) {
+      var r = t.getBoundingClientRect();
+      if (r.width > 0 && r.width <= 160 && r.height <= 160) left = r.left;
+    }
     var d = describe(a);
     d.align = 'right';
+    lastTapNote = '送信: ' + a.tagName + ' ' + Math.round(ar.width) + 'x' + Math.round(ar.height) +
+      ' の (' + Math.round(x - ar.left) + ',' + Math.round(y - ar.top) + ')';
     send({
       t: 'tap', url: cleanUrl(), page: pageKey(), anchor: d,
-      x: (r.left - ar.left) / ar.width, y: (cy - ar.top) / ar.height
+      x: (left - ar.left) / ar.width, y: (y - ar.top) / ar.height
     });
   }
 
