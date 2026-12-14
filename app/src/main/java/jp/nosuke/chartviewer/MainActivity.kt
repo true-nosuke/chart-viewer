@@ -74,6 +74,11 @@ class MainActivity : AppCompatActivity() {
         /** このタブを開いた元のタブ（スライド → 紙面へ戻る用） */
         var originTabId: String? = null
         var lastUsed = 0L
+        /** 層B: ページを最後に押した位置（直後にスライドが開いたら、その問題のボタンとして覚える） */
+        var lastTap: JSONObject? = null
+        var lastTapAt = 0L
+        /** ダブルタップで閉じる判定用 */
+        var lastChipTapAt = 0L
 
         val url: String get() = (if (loaded) web.url else null)?.takeIf { !it.startsWith("about:") } ?: state.url
         val loc: Loc get() = Urls.parse(url)
@@ -101,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recordBar: HorizontalScrollView
     private lateinit var recordRow: LinearLayout
     private lateinit var lockOverlay: FrameLayout
+    private lateinit var confetti: ConfettiView
+    private val closedTabs = ArrayDeque<TabState>()
 
     private val tabs = mutableListOf<Tab>()
     private var current = 0
@@ -354,8 +361,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { authenticate() }
         }
 
+        confetti = ConfettiView(this)
         val outer = FrameLayout(this)
         outer.addView(root, matchParent())
+        outer.addView(confetti, matchParent())
         outer.addView(lockOverlay, matchParent())
         setContentView(outer)
 
@@ -486,7 +495,16 @@ class MainActivity : AppCompatActivity() {
         val tab = Tab(state, chip)
         tab.web = createWebView(tab)
         webContainer.addView(tab.web, 0, matchParent())
-        chip.setOnClickListener { selectTab(tabs.indexOf(tab)) }
+        chip.setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (now - tab.lastChipTapAt < 350 && tabs.indexOf(tab) == current) {
+                tab.lastChipTapAt = 0
+                closeTabWithUndo(tab)
+            } else {
+                tab.lastChipTapAt = now
+                selectTab(tabs.indexOf(tab))
+            }
+        }
         chip.setOnLongClickListener { tabMenu(tab, it); true }
         tabStrip.addView(chip, tabStrip.indexOfChild(addTabChip), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -590,6 +608,7 @@ class MainActivity : AppCompatActivity() {
                 if (src?.kind == Kind.VIEWER && src.bookId == book && book != null &&
                     code != null && page != null && Codes.split(code) != null
                 ) store.putCodePage(code, book, page)
+                if (source != null && src?.kind == Kind.VIEWER && book != null && code != null) learnIconPin(source, book, code)
                 val t = tabs.firstOrNull { it.loc.kind == Kind.SLIDE && it.loc.bookId == book }
                 if (t != null) {
                     if (source != null && source !== t) t.originTabId = source.state.id
@@ -614,6 +633,44 @@ class MainActivity : AppCompatActivity() {
                 } else handleNavigation(uri)
             }
         }
+    }
+
+    /** ダブルタップで閉じる。誤操作に備えて「元に戻す」を出す */
+    private fun closeTabWithUndo(tab: Tab) {
+        val saved = tab.state.copy(url = tab.url)
+        val wasOnly = tabs.size == 1
+        closeTab(tab)
+        if (wasOnly) { toast("最後のタブなので本棚に戻しました"); return }
+        closedTabs.addLast(saved)
+        while (closedTabs.size > 10) closedTabs.removeFirst()
+        com.google.android.material.snackbar.Snackbar.make(root, "「${saved.title.take(12)}」を閉じました", 4000)
+            .setAction("元に戻す") {
+                closedTabs.remove(saved)
+                val t = newTab(saved.url, null)
+                t.state.title = saved.title
+                t.state.customTitle = saved.customTitle
+                refreshChip(t)
+                persistTabs()
+            }.show()
+    }
+
+    /**
+     * 層B: 紙面の問題アイコンを押した直後にその問題のスライドが開いたら、アイコンの左に記録ボタンを置く。
+     * 同じ問題のボタンが既にあれば何もしない。
+     */
+    private fun learnIconPin(source: Tab, book: String, code: String) {
+        if (!prefs.layerOverlay || Codes.split(code) == null) return
+        val tap = source.lastTap ?: return
+        if (System.currentTimeMillis() - source.lastTapAt > 4000) return
+        source.lastTap = null
+        if (store.livePins().any { it.number == code }) return
+        store.putPin(Pin(
+            UUID.randomUUID().toString(), book, code, listOf(""),
+            tap.optString("url"), tap.optString("page"),
+            (tap.optJSONObject("anchor") ?: JSONObject()).toString(),
+            tap.optDouble("x"), tap.optDouble("y"), 0,
+        ))
+        broadcastProgress()
     }
 
     private fun closeTab(tab: Tab) {
@@ -1134,9 +1191,28 @@ class MainActivity : AppCompatActivity() {
                 }
                 broadcastProgress()
                 refreshBars()
+                if (item.itemId in 1..3) celebrate(marks[item.itemId - 1], anchor)
                 true
             }
         }.show()
+    }
+
+    /** 記録したときの演出。音は出さない（軽い振動のみ）。設定でオフにできる */
+    private fun celebrate(mark: String, from: View?) {
+        if (!store.getBool("celebrate", true) || mark !in marks) return
+        var x = -1f
+        var y = -1f
+        if (from != null && from.isAttachedToWindow) {
+            val a = IntArray(2); val b = IntArray(2)
+            from.getLocationInWindow(a); confetti.getLocationInWindow(b)
+            x = (a[0] - b[0] + from.width / 2).toFloat()
+            y = (a[1] - b[1] + from.height / 2).toFloat()
+        }
+        confetti.play(mark, x, y, store.todayOkCount())
+        confetti.performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mark == "⭕") android.view.HapticFeedbackConstants.CONFIRM
+            else android.view.HapticFeedbackConstants.VIRTUAL_KEY
+        )
     }
 
     // =====================================================================
@@ -1320,6 +1396,7 @@ class MainActivity : AppCompatActivity() {
         when (m.optString("t")) {
             "hello" -> post(proxy, store.progressState(pinMode))
             "pinAt" -> if (currentTab === tab) placePin(tab, m)
+            "tap" -> { tab.lastTap = m; tab.lastTapAt = System.currentTimeMillis() }
             "mark" -> {
                 val id = m.optString("id")
                 val pin = store.pins[m.optString("pinId")]
@@ -1329,13 +1406,23 @@ class MainActivity : AppCompatActivity() {
                     store.addMark(id, parts.getOrElse(0) { "" }, parts.getOrElse(1) { "" }, parts.getOrElse(2) { "" }, mark)
                 } else if (pin != null) {
                     store.markCode(pin.material, pin.number, id.removePrefix(pin.number), mark)
+                } else {
+                    // ページ内リンクから見つけた問題（ボタン未保存）
+                    val code = m.optString("code")
+                    val book = tab.loc.bookId
+                    if (code.isNotBlank() && book != null) store.markCode(book, code, id.removePrefix(code), mark)
                 }
                 broadcastProgress(); refreshBars()
+                celebrate(mark, null)
             }
             "undo" -> { store.undoMark(m.optString("id")); broadcastProgress(); refreshBars() }
             "pinEdit" -> store.pins[m.optString("pinId")]?.let { editPin(it) }
-            "openSlide" -> store.pins[m.optString("pinId")]?.let { p ->
-                if (Codes.split(p.number) != null) openProblem(p.material, p.number)
+            "openSlide" -> {
+                val p = store.pins[m.optString("pinId")]
+                val code = m.optString("code")
+                val book = tab.loc.bookId
+                if (p != null && Codes.split(p.number) != null) openProblem(p.material, p.number)
+                else if (code.isNotBlank() && book != null) openProblem(book, code)
             }
         }
     }
@@ -1568,6 +1655,7 @@ class MainActivity : AppCompatActivity() {
             "起動時の指紋ロック: " + onOff(prefs.appLock),
             "オンライン保存（同期）: $syncStatus",
             "ログイン切れの記録",
+            "記録したときの演出: " + onOff(store.getBool("celebrate", true)),
             "アップデート（現在 b${BuildConfig.VERSION_CODE}）…",
             "開発者設定（ページへの介入）…",
             "このアプリについて",
@@ -1579,9 +1667,10 @@ class MainActivity : AppCompatActivity() {
                     0 -> toggleAppLock()
                     1 -> syncDialog()
                     2 -> loginLogDialog()
-                    3 -> updateDialog()
-                    4 -> developerDialog()
-                    5 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
+                    3 -> { store.setSetting("celebrate", !store.getBool("celebrate", true)); settingsDialog() }
+                    4 -> updateDialog()
+                    5 -> developerDialog()
+                    6 -> AlertDialog.Builder(this).setTitle(getString(R.string.app_name))
                         .setMessage("バージョン ${BuildConfig.VERSION_NAME}\n\nエスビューア（sviewer.jp）を表示する個人用ブラウザです。教材の取得・表示は公式サイトのまま行います。\n\n公式の書き込みは端末内に保存されている可能性があります。機種変更の際は、公式の本棚の「設定 → データの移行」も行ってください。")
                         .setPositiveButton("OK", null).show()
                 }

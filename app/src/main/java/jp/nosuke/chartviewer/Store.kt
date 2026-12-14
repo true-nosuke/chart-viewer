@@ -194,16 +194,19 @@ class Store(context: Context) {
         val pinArr = JSONArray()
         livePins().forEach { p ->
             val isNew = Codes.split(p.number) != null && p.material.startsWith("S")
+            val anchor = runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject())
+            // 問題アイコンの左に置くボタンは、問題名を省いて記録だけを出す
+            val besideIcon = anchor.optString("align") == "right"
             val chips = JSONArray()
             (if (isNew) subsOf(p.number) else p.subs.ifEmpty { listOf("") }).forEachIndexed { i, sub ->
                 val id = if (isNew) recordId(p.number, sub) else "${p.material}|${p.number}|$sub"
-                val head = if (isNew) Codes.shortLabel(p.material, p.number) else p.number
+                val head = if (besideIcon) "" else if (isNew) Codes.shortLabel(p.material, p.number) else p.number
                 chips.put(JSONObject().put("id", id).put("label", if (i == 0) head + sub else sub))
             }
             pinArr.put(JSONObject().apply {
                 put("id", p.id); put("title", if (isNew) Codes.label(p.material, p.number) else p.material + " " + p.number)
-                put("chips", chips); put("page", p.page)
-                put("anchor", runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject()))
+                put("chips", chips); put("page", p.page); put("code", if (isNew) p.number else "")
+                put("anchor", anchor)
                 put("x", p.x); put("y", p.y)
             })
         }
@@ -219,6 +222,7 @@ class Store(context: Context) {
             .put("t", "state").put("pinMode", pinMode)
             .put("today", shortDate(java.time.LocalDate.now().toString()))
             .put("pins", pinArr).put("records", rec)
+            .put("subs", JSONObject().apply { subCounts.forEach { (c, v) -> put(c, v.first) } })
             .toString()
     }
 
@@ -289,6 +293,12 @@ class Store(context: Context) {
         val mapped = codesOnSpread(bookId, leftPage).toSet()
         return ((before + 1) until minOf(after, before + 7))
             .map { Codes.build(prefix, letter, it) }.filter { it !in mapped }
+    }
+
+    /** 今日 ⭕ を付けた数（演出用） */
+    fun todayOkCount(): Int {
+        val today = java.time.LocalDate.now().toString()
+        return problems.values.count { r -> !r.deleted && r.entries.any { it.date == today && it.mark == "⭕" } }
     }
 
     /** 最後に記録した問題（「続きから」用） */

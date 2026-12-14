@@ -12,7 +12,9 @@
   if (window.__cvProgress) return;
   window.__cvProgress = true;
 
-  var S = { pins: [], rec: {}, pinMode: false, today: '' };
+  var S = { pins: [], rec: {}, subs: {}, pinMode: false, today: '' };
+  var vnodes = {};         // code -> { el, target }（ページ内リンクから見つけた問題。保存はしない）
+  var CODE_RE = /\d{2}MH[A-Za-z]+\d*[A-Za-z]\d{3}/;
   var nodes = {};          // pinId -> { el, pin, anchor, at }
   var layer = null, tip = null, tipFor = null;
   var down = null, lastPlace = 0;
@@ -42,7 +44,8 @@
     var m;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.t === 'state') {
-      S.pins = m.pins || []; S.rec = m.records || {}; S.pinMode = !!m.pinMode; S.today = m.today || '';
+      S.pins = m.pins || []; S.rec = m.records || {}; S.subs = m.subs || {};
+      S.pinMode = !!m.pinMode; S.today = m.today || '';
       rebuild();
     } else if (m.t === 'mode') {
       S.pinMode = !!m.pinMode;
@@ -94,15 +97,28 @@
     return d;
   }
 
+  function isMedia(e) {
+    var t = e.tagName;
+    return t === 'IMG' || t === 'CANVAS' || t === 'svg' || t === 'SVG' || t === 'VIDEO' || !!bgOf(e, true);
+  }
+
+  /** その点の下にある一番大きい画像・canvas（＝紙面）。小さいアイコンを掴まないため */
+  function largestMediaAt(x, y, exclude) {
+    var els = document.elementsFromPoint(x, y) || [], best = null, area = 0;
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (e === exclude || (e.closest && e.closest('#cv-layer')) || !isMedia(e)) continue;
+      var r = e.getBoundingClientRect(), a = r.width * r.height;
+      if (a > area) { area = a; best = e; }
+    }
+    return best;
+  }
+
   function anchorAt(x, y) {
     var els = document.elementsFromPoint(x, y) || [];
     var i, e;
-    for (i = 0; i < els.length; i++) {
-      e = els[i];
-      if (e.closest && e.closest('#cv-layer')) continue;
-      var t = e.tagName;
-      if (t === 'IMG' || t === 'CANVAS' || t === 'svg' || t === 'SVG' || t === 'VIDEO' || bgOf(e, true)) return e;
-    }
+    var big = largestMediaAt(x, y, null);
+    if (big) return big;
     for (i = 0; i < els.length; i++) {
       e = els[i];
       if (e === document.documentElement || e === document.body) continue;
@@ -179,7 +195,7 @@
         var c = document.createElement('span');
         c.className = 'cv-chip';
         c.dataset.act = 'chip'; c.dataset.pin = p.id; c.dataset.rid = ch.id; c.dataset.label = ch.label;
-        c.appendChild(document.createTextNode(ch.label + ' ' + (e ? e.m : '＋')));
+        c.appendChild(document.createTextNode((ch.label ? ch.label + ' ' : '') + (e ? e.m : '＋')));
         if (e) {
           var d = document.createElement('span');
           d.className = 'cv-d'; d.textContent = e.d;
@@ -191,6 +207,7 @@
     Object.keys(nodes).forEach(function (k) {
       if (!keep[k]) { nodes[k].el.remove(); delete nodes[k]; }
     });
+    Object.keys(vnodes).forEach(function (c) { fillVirtual(vnodes[c], c); });
     closeTip();
   }
 
@@ -207,14 +224,26 @@
           var r = a.getBoundingClientRect();
           if (r.width > 20 && r.height > 20) {
             var x = r.left + n.pin.x * r.width, y = r.top + n.pin.y * r.height;
-            if (x > -60 && y > -30 && x < innerWidth + 10 && y < innerHeight + 10) {
-              n.el.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y - 11) + 'px)';
+            if (x > -60 && y > -30 && x < innerWidth + 400 && y < innerHeight + 10) {
+              // align=right: 問題アイコンの左に、右端をそろえて置く
+              if (n.pin.anchor && n.pin.anchor.align === 'right') x -= n.el.offsetWidth + 4;
+              n.el.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y - n.el.offsetHeight / 2) + 'px)';
               show = true;
             }
           }
         }
         var disp = show ? 'flex' : 'none';
         if (n.el.style.display !== disp) n.el.style.display = disp;
+      }
+      for (var c in vnodes) {
+        var v = vnodes[c], tr = v.target.isConnected ? v.target.getBoundingClientRect() : null;
+        var vis = tr && tr.width > 0 && tr.bottom > 0 && tr.top < innerHeight;
+        if (vis) {
+          v.el.style.transform = 'translate(' + Math.round(tr.left - v.el.offsetWidth - 4) + 'px,' +
+            Math.round(tr.top + tr.height / 2 - v.el.offsetHeight / 2) + 'px)';
+        }
+        var vd = vis ? 'flex' : 'none';
+        if (v.el.style.display !== vd) v.el.style.display = vd;
       }
       if (tip) positionTip();
     } catch (e) {}
@@ -240,7 +269,7 @@
     ['⭕', '🔺', '❌'].forEach(function (m) { row.appendChild(button(m, 'mark', m)); });
     row.appendChild(button('↩', 'undo', '', 'cv-s'));
     row.appendChild(button('問', 'open', '', 'cv-s'));
-    row.appendChild(button('⋯', 'edit', '', 'cv-s'));
+    if (!p.virtual) row.appendChild(button('⋯', 'edit', '', 'cv-s'));
     tip.appendChild(row);
     var h = S.rec[rid] || [];
     var hd = document.createElement('div');
@@ -278,7 +307,8 @@
     if (!el) return;
     var act = el.dataset.act;
     if (act === 'chip') {
-      var p = findPin(el.dataset.pin);
+      var pid0 = el.dataset.pin || '';
+      var p = pid0.indexOf('v:') === 0 ? { id: pid0, code: pid0.slice(2), title: '', virtual: true } : findPin(pid0);
       if (p) openTip(el, p, el.dataset.rid, el.dataset.label);
       return;
     }
@@ -287,10 +317,10 @@
     if (act === 'mark') {
       var mark = el.dataset.val;
       S.rec[id] = [{ d: S.today, m: mark }].concat((S.rec[id] || []).filter(function (e) { return e.d !== S.today; }));
-      send({ t: 'mark', id: id, pinId: tp.id, mark: mark });
+      send({ t: 'mark', id: id, pinId: tp.id, code: tp.code || '', mark: mark });
       rebuild();
     } else if (act === 'open') {
-      send({ t: 'openSlide', pinId: tp.id });
+      send({ t: 'openSlide', pinId: tp.id, code: tp.code || '' });
       closeTip();
     } else if (act === 'undo') {
       send({ t: 'undo', id: id });
@@ -368,9 +398,80 @@
           }
           if (S.pinMode) { handlePinMode(ev, type); return; }
           if (type === 'pointerdown' && tip) closeTip();
+          if (type === 'click') reportTap(ev);
         } catch (e) {}
       }, { capture: true, passive: false });
     });
+
+  // ---------------- 問題アイコンの自動検出・学習 ----------------
+
+  function subsFor(code) {
+    var n = S.subs[code] || 0, out = [];
+    if (n >= 2) { for (var i = 1; i <= n; i++) out.push('(' + i + ')'); } else out.push('');
+    return out;
+  }
+
+  function fillVirtual(v, code) {
+    v.el.textContent = '';
+    subsFor(code).forEach(function (sub) {
+      var e = (S.rec[code + sub] || [])[0];
+      var c = document.createElement('span');
+      c.className = 'cv-chip';
+      c.dataset.act = 'chip'; c.dataset.pin = 'v:' + code; c.dataset.rid = code + sub; c.dataset.label = sub;
+      c.appendChild(document.createTextNode((sub ? sub + ' ' : '') + (e ? e.m : '＋')));
+      if (e) { var d = document.createElement('span'); d.className = 'cv-d'; d.textContent = e.d; c.appendChild(d); }
+      v.el.appendChild(c);
+    });
+  }
+
+  /** ページ内のリンク・属性に問題コードがあれば、その要素の左に記録を出す（保存済みのボタンがある問題は除く） */
+  function scanCodes() {
+    if (!ensureLayer()) return;
+    var pinned = {};
+    S.pins.forEach(function (p) { if (p.code) pinned[p.code] = 1; });
+    var found = {};
+    var els = document.querySelectorAll('a[href],[onclick],[data-code],[data-id],[data-page],[data-href],[data-url]');
+    for (var i = 0; i < els.length && i < 3000; i++) {
+      var e = els[i];
+      if (e.closest('#cv-layer')) continue;
+      var m = null;
+      for (var j = 0; j < e.attributes.length && !m; j++) m = String(e.attributes[j].value).match(CODE_RE);
+      if (!m || pinned[m[0]] || found[m[0]]) continue;
+      found[m[0]] = 1;
+      var v = vnodes[m[0]];
+      if (!v) {
+        v = vnodes[m[0]] = { el: document.createElement('div'), target: e };
+        v.el.className = 'cv-pin'; v.el.style.display = 'none';
+        layer.appendChild(v.el);
+        fillVirtual(v, m[0]);
+      }
+      v.target = e;
+    }
+    Object.keys(vnodes).forEach(function (c) {
+      if (!found[c]) { vnodes[c].el.remove(); delete vnodes[c]; }
+    });
+  }
+
+  /** ページを押したとき、押した要素の位置をアプリに伝える。直後にスライドが開いたら、その問題のボタンとして覚える */
+  function reportTap(ev) {
+    var t = ev.target;
+    if (!t || !t.getBoundingClientRect) return;
+    var r = t.getBoundingClientRect();
+    if (r.width > 160 || r.height > 160 || r.width === 0) {
+      r = { left: ev.clientX - 12, top: ev.clientY - 12, width: 24, height: 24 };
+    }
+    var cy = r.top + r.height / 2;
+    var a = largestMediaAt(r.left + r.width / 2, cy, t);
+    if (!a) return;
+    var ar = a.getBoundingClientRect();
+    if (ar.width < 80 || ar.height < 80) return;
+    var d = describe(a);
+    d.align = 'right';
+    send({
+      t: 'tap', url: cleanUrl(), page: pageKey(), anchor: d,
+      x: (r.left - ar.left) / ar.width, y: (cy - ar.top) / ar.height
+    });
+  }
 
   // ---------------- 起動 ----------------
 
@@ -386,7 +487,8 @@
       var lastHref = location.href;
       setInterval(function () {
         if (location.href !== lastHref) { lastHref = location.href; send({ t: 'hello', url: cleanUrl() }); }
-        if (layer && !layer.isConnected) { layer = null; ensureLayer(); }
+        if (layer && !layer.isConnected) { layer = null; ensureLayer(); for (var c in vnodes) layer.appendChild(vnodes[c].el); }
+        scanCodes();
       }, 1000);
     } catch (e) {}
   }
