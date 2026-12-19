@@ -98,12 +98,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var forwardButton: TextView
     private lateinit var panelButton: TextView
     private lateinit var reviewButton: TextView
-    private var pinButton: TextView? = null
     /** 層C「公式ツールバーを隠す」のときだけ作るボタン */
     private val officialButtons = mutableListOf<Pair<TextView, Set<Kind>>>()
     private var officialToggle: TextView? = null
     private lateinit var loginBanner: TextView
-    private lateinit var pinBar: LinearLayout
     private lateinit var loadingBar: ProgressBar
     private lateinit var webContainer: FrameLayout
     private lateinit var panel: LinearLayout
@@ -123,7 +121,6 @@ class MainActivity : AppCompatActivity() {
     private var suppressLockOnce = false
     private var lastPullAt = 0L
     private var lastSyncMessage = ""
-    private var pinMode = false
     private var panelOpen = false
     private val progressJs by lazy { assets.open("progress.js").bufferedReader().use { it.readText() } }
 
@@ -216,7 +213,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleBack() {
-        if (pinMode) { setPinMode(false); return }
         if (panelOpen) { setPanel(false); return }
         val t = currentTab ?: run { finish(); return }
         if (!screenBack(t)) finish()
@@ -262,9 +258,6 @@ class MainActivity : AppCompatActivity() {
             toolButton("🔖", "しおり") { shioriDialog() },
             panelButton, reviewButton,
         )
-        if (prefs.layerOverlay) {
-            pinButton = toolButton("◎", "進捗ボタンを置く") { setPinMode(!pinMode) }.also { actions += it }
-        }
         // 層C: 公式ツールバーを隠したときの代わりのボタン（層C が OFF なら作らない）
         if (officialToolbarHidden()) {
             fun ob(label: String, desc: String, kinds: Set<Kind>, onClick: () -> Unit) =
@@ -311,21 +304,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(loginBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // ---- 進捗ボタン設置バー（層B） ----
-        pinBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xFFFFF3C4.toInt())
-            setPadding(12.dp(), 0, 4.dp(), 0)
-            visibility = View.GONE
-            addView(TextView(this@MainActivity).apply {
-                text = "問題番号の近くをタップ → 進捗ボタンを設置"
-                setTextColor(0xFF5D4300.toInt())
-                textSize = 14f
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(barButton("完了") { setPinMode(false) })
-        }
-        root.addView(pinBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 44.dp()))
 
         loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE
@@ -1588,8 +1566,7 @@ class MainActivity : AppCompatActivity() {
         val m = runCatching { JSONObject(data) }.getOrNull() ?: return
         if (tab.proxies.none { it === proxy }) tab.proxies += proxy
         when (m.optString("t")) {
-            "hello" -> post(proxy, store.progressState(pinMode))
-            "pinAt" -> if (currentTab === tab) placePin(tab, m)
+            "hello" -> post(proxy, store.progressState(false))
             "tap" -> {
                 tab.lastTap = m
                 tab.lastTapAt = System.currentTimeMillis()
@@ -1637,41 +1614,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun broadcastProgress() {
         if (!prefs.layerOverlay) return
-        val s = store.progressState(pinMode)
+        val s = store.progressState(false)
         tabs.forEach { t -> t.proxies.toList().forEach { post(it, s) } }
-    }
-
-    private fun setPinMode(on: Boolean) {
-        if (on && currentTab?.proxies.isNullOrEmpty()) {
-            toast("このページでは進捗ボタンを使えません（紙面のタブで使ってください）")
-            return
-        }
-        pinMode = on
-        pinBar.visibility = if (on) View.VISIBLE else View.GONE
-        pinButton?.setBackgroundColor(if (on) 0x44FFFFFF else Color.TRANSPARENT)
-        val msg = JSONObject().put("t", "mode").put("pinMode", on).toString()
-        tabs.forEach { t -> t.proxies.toList().forEach { post(it, msg) } }
-    }
-
-    private fun placePin(tab: Tab, req: JSONObject) {
-        val loc = tab.loc
-        val book = loc.bookId ?: currentBookId()
-        val last = Codes.split(prefs.lastPinCode)
-        val init = last?.let { Codes.build(it.prefix, it.letter, it.number + 1) }
-        jumpBoard(pick = true, initBook = book, initCode = init, title = "進捗ボタンを置く") { b, code, subs ->
-            store.putPin(Pin(
-                UUID.randomUUID().toString(), b, code, listOf(""),
-                req.optString("url"), req.optString("page"),
-                (req.optJSONObject("anchor") ?: JSONObject()).toString(),
-                req.optDouble("x"), req.optDouble("y"), 0,
-            ))
-            if ((store.subCounts[code]?.first ?: 0) != subs) store.setSubCount(code, subs)
-            val page = loc.printPage
-            if (page != null && loc.bookId == b) store.putCodePage(code, b, page)
-            prefs.lastPinCode = code
-            broadcastProgress()
-            refreshBars()
-        }
     }
 
     private fun editPin(p: Pin) {
