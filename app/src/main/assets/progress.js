@@ -106,13 +106,21 @@
     return t === 'IMG' || t === 'CANVAS' || t === 'svg' || t === 'SVG' || t === 'VIDEO' || !!bgOf(e, true);
   }
 
-  /** その点の下にある一番大きい画像・canvas（＝紙面）。小さいアイコンを掴まないため */
+  /**
+   * その点に重なっている一番大きい画像・canvas（＝紙面）。
+   * 紙面の画像は pointer-events:none のことがあり elementsFromPoint に出てこないので、位置の重なりで探す。
+   * 小さいアイコン（exclude や 80px 未満）は紙面とみなさない。
+   */
   function largestMediaAt(x, y, exclude) {
-    var els = document.elementsFromPoint(x, y) || [], best = null, area = 0;
-    for (var i = 0; i < els.length; i++) {
-      var e = els[i];
-      if (e === exclude || (e.closest && e.closest('#cv-layer')) || !isMedia(e)) continue;
-      var r = e.getBoundingClientRect(), a = r.width * r.height;
+    var best = null, area = 0;
+    var list = document.querySelectorAll('img,canvas,svg,video,[style*="background-image"]');
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (e === exclude || (e.closest && e.closest('#cv-layer'))) continue;
+      var r = e.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) continue;
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+      var a = r.width * r.height;
       if (a > area) { area = a; best = e; }
     }
     return best;
