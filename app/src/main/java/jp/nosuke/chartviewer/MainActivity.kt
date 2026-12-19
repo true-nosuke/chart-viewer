@@ -74,6 +74,8 @@ class MainActivity : AppCompatActivity() {
         /** このタブを開いた元のタブ（スライド → 紙面へ戻る用） */
         var originTabId: String? = null
         var lastUsed = 0L
+        /** 層C: 公式ツールバーを一時的に表示しているか（ページを読み込み直すと隠す状態に戻る） */
+        var showOfficialToolbar = false
         /** 層B: ページを最後に押した位置（直後にスライドが開いたら、その問題のボタンとして覚える） */
         var lastTap: JSONObject? = null
         var lastTapAt = 0L
@@ -97,6 +99,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panelButton: TextView
     private lateinit var reviewButton: TextView
     private var pinButton: TextView? = null
+    /** 層C「公式ツールバーを隠す」のときだけ作るボタン */
+    private val officialButtons = mutableListOf<Pair<TextView, Set<Kind>>>()
+    private var officialToggle: TextView? = null
     private lateinit var loginBanner: TextView
     private lateinit var pinBar: LinearLayout
     private lateinit var loadingBar: ProgressBar
@@ -259,6 +264,18 @@ class MainActivity : AppCompatActivity() {
         )
         if (prefs.layerOverlay) {
             pinButton = toolButton("◎", "進捗ボタンを置く") { setPinMode(!pinMode) }.also { actions += it }
+        }
+        // 層C: 公式ツールバーを隠したときの代わりのボタン（層C が OFF なら作らない）
+        if (officialToolbarHidden()) {
+            fun ob(label: String, desc: String, kinds: Set<Kind>, onClick: () -> Unit) =
+                toolButton(label, desc, onClick).apply { textSize = 15f }.also { officialButtons += it to kinds; actions.add(0, it) }
+            val both = setOf(Kind.VIEWER, Kind.SLIDE)
+            // actions.add(0, …) で先頭に入れるので、並べたい順の逆に作る
+            officialToggle = ob("公式", "公式ツールバーを一時表示", both) { toggleOfficialToolbar() }
+            ob("›", "次へ（公式）", both) { officialPage(next = true) }
+            ob("‹", "前へ（公式）", both) { officialPage(next = false) }
+            ob("連携", "教材連携（公式）", both) { clickOfficial("教材連携", "教材連携") }
+            ob("目次", "目次（公式）", setOf(Kind.VIEWER)) { clickOfficial("目次", "目次") }
         }
         actions += more
 
@@ -463,6 +480,9 @@ class MainActivity : AppCompatActivity() {
         val due = store.reviewItems().count { !it.due.isAfter(today) }
         reviewButton.text = if (due > 0) "復$due" else "復"
         panelButton.alpha = if (currentTab?.loc?.kind == Kind.VIEWER) 1f else 0.35f
+        val kind = currentTab?.loc?.kind
+        officialButtons.forEach { (b, kinds) -> b.alpha = if (kind in kinds) 1f else 0.35f }
+        officialToggle?.setBackgroundColor(if (currentTab?.showOfficialToolbar == true) 0x44FFFFFF else Color.TRANSPARENT)
     }
 
     // =====================================================================
@@ -997,6 +1017,15 @@ class MainActivity : AppCompatActivity() {
         ) view.evaluateJavascript(progressJs, null)
 
         if (!prefs.layerModify) return // 層C が OFF なら公式ページには何もしない
+        if (Domains.isSviewer(host) && officialToolbarHidden()) {
+            val tab = tabs.firstOrNull { it.web === view }
+            val kind = Urls.parse(url).kind
+            if (tab != null && (kind == Kind.VIEWER || kind == Kind.SLIDE)) {
+                tab.showOfficialToolbar = false // 読み込み直したら隠す状態に戻す
+                view.evaluateJavascript(Injector.toolbarScript(hide = true), null)
+                if (currentTab === tab) refreshBars()
+            }
+        }
         if (Domains.isSviewer(host)) {
             val css = store.getString("customCss")
             if (css.isNotBlank()) view.evaluateJavascript(Injector.styleScript(false, css), null)
@@ -1009,6 +1038,71 @@ class MainActivity : AppCompatActivity() {
             if (prefs.googleAutoLogin) tryGoogleLogin(view)
             injectLogin(view)
         }
+    }
+
+    // ---------------- 層C: 公式ツールバーを隠す ----------------
+
+    private fun officialToolbarHidden() = prefs.layerModify && prefs.hideOfficialToolbar
+
+    /**
+     * 隠れた公式ボタン（img[alt=...]）を click() で押す。描画が遅れている場合に備えて 0.3 秒おきに最大 10 回試し、
+     * それでも無ければ黙って失敗せず、公式ツールバーの一時表示へ誘導する。
+     */
+    private fun clickOfficial(alt: String, label: String, attempt: Int = 0, onMissing: (() -> Unit)? = null) {
+        val t = currentTab ?: return
+        val kind = t.loc.kind
+        if (kind != Kind.VIEWER && kind != Kind.SLIDE) { toast("紙面かスライドのタブで使えます"); return }
+        t.web.evaluateJavascript(Injector.clickOfficialScript(alt)) { r ->
+            when {
+                r == "\"ok\"" -> {}
+                attempt < 10 -> t.web.postDelayed({ clickOfficial(alt, label, attempt + 1, onMissing) }, 300)
+                onMissing != null -> onMissing()
+                else -> officialMissingDialog(label)
+            }
+        }
+    }
+
+    private fun officialMissingDialog(label: String) {
+        AlertDialog.Builder(this)
+            .setTitle("「$label」を使えません")
+            .setMessage("公式の表示が変わったため、アプリから「$label」を押せませんでした。公式ツールバーを一時的に表示して、そこから操作してください。")
+            .setPositiveButton("公式ツールバーを表示") { _, _ -> setOfficialToolbarShown(true) }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    /**
+     * 前へ・次へ。隠れた公式ボタンへの click 委譲を優先する（公式と同じ見開き単位で進む）。
+     * 紙面でボタンが見つからないときだけ、URL の #page（内部ページ番号 ±1）で送る。
+     */
+    private fun officialPage(next: Boolean) {
+        val label = if (next) "次へ" else "前へ"
+        clickOfficial(label, label) {
+            val t = currentTab ?: return@clickOfficial
+            val loc = t.loc
+            val n = loc.internalPage
+            if (loc.kind == Kind.VIEWER && n != null) {
+                val to = if (next) n + 1 else maxOf(1, n - 1)
+                t.web.evaluateJavascript("location.hash='page=$to'", null)
+            } else officialMissingDialog(label)
+        }
+    }
+
+    private fun toggleOfficialToolbar() {
+        val t = currentTab ?: return
+        setOfficialToolbarShown(!t.showOfficialToolbar)
+    }
+
+    private fun setOfficialToolbarShown(show: Boolean) {
+        val t = currentTab ?: return
+        t.showOfficialToolbar = show
+        t.web.evaluateJavascript(Injector.toolbarScript(hide = !show)) { status ->
+            if (!show && status.contains("hidden").not() && status.length > 2) {
+                toast("公式ツールバーを隠せませんでした: " + status.trim('"'))
+            }
+        }
+        if (show) toast("公式ツールバーを表示しました（もう一度「公式」で隠す）")
+        refreshBars()
     }
 
     /** 層C: ログイン画面の「Googleでログイン」を自動で押す。60秒に1回まで */
@@ -1954,6 +2048,10 @@ class MainActivity : AppCompatActivity() {
         if (prefs.layerModify) {
             items += ("　Googleで自動再ログイン: " + onOff(prefs.googleAutoLogin)) to {
                 prefs.googleAutoLogin = !prefs.googleAutoLogin; developerDialog()
+            }
+            items += ("　公式ツールバーを隠す（目次・教材連携・前へ/次へをアプリ側に）: " + onOff(prefs.hideOfficialToolbar)) to {
+                prefs.hideOfficialToolbar = !prefs.hideOfficialToolbar
+                restartForLayer()
             }
             items += "　カスタムCSS" to { codeDialog("カスタムCSS", "customCss", "例: .header{display:none}") }
             items += "　カスタムJS" to { codeDialog("カスタムJS", "customJs", "ページ読み込み時に1回実行されます") }
