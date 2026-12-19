@@ -65,6 +65,10 @@ class ConfettiView(context: Context) : View(context) {
      */
     fun play(mark: String, ox: Float, oy: Float, todayOk: Int) {
         if (width == 0 || height == 0) return
+        // 先に前の演出を止める。止めたときの終了処理が新しい演出を消さないよう、anim を外してから cancel する
+        val old = anim
+        anim = null
+        old?.cancel()
         val x0 = if (ox < 0) width / 2f else ox
         val y0 = if (oy < 0) height * 0.75f else oy
         parts.clear()
@@ -100,22 +104,25 @@ class ConfettiView(context: Context) : View(context) {
         captionPaint.textSize = 30 * density
         stampPaint.textSize = 120 * density
 
-        anim?.cancel()
         t = 0f
         lastFrame = System.nanoTime()
-        anim = ValueAnimator.ofFloat(0f, 1f).apply {
+        val a = ValueAnimator.ofFloat(0f, 1f)
+        anim = a
+        a.apply {
             duration = if (mark == "⭕") 2200 else 1600
             interpolator = LinearInterpolator()
-            addUpdateListener { a ->
+            addUpdateListener { va ->
                 val now = System.nanoTime()
                 val dt = min((now - lastFrame) / 1e9f, 0.05f)
                 lastFrame = now
-                t = a.animatedValue as Float
+                t = va.animatedValue as Float
                 step(dt)
                 invalidate()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (animation !== anim) return // 次の演出に置き換わった古いアニメーション
+                    anim = null
                     parts.clear(); stamp = ""; invalidate()
                 }
             })

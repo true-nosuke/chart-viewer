@@ -405,15 +405,9 @@
           if (S.pinMode) { handlePinMode(ev, type); return; }
           if (type === 'pointerdown') {
             if (tip) closeTip();
+            // 公式は押した瞬間にスライドを開くことがあるので、指を離すのを待たずに位置を送る
             var p0 = point(ev);
-            tapDown = p0 ? { x: p0.x, y: p0.y, t: Date.now() } : null;
-          } else if (type === 'pointerup' && tapDown) {
-            // ページ側が click を止めていても拾えるよう、指を離した時点で「タップ」と判定する
-            var p1 = point(ev);
-            if (p1 && Math.abs(p1.x - tapDown.x) + Math.abs(p1.y - tapDown.y) < 12 && Date.now() - tapDown.t < 700) {
-              reportTapAt(ev, p1.x, p1.y);
-            }
-            tapDown = null;
+            if (p0) reportTapAt(ev, p0.x, p0.y);
           }
         } catch (e) {}
       }, { capture: true, passive: false });
@@ -473,7 +467,6 @@
    * 問題アイコンは canvas に描かれているので、押した点そのものを「紙面（canvas）に対する位置」で送る。
    * 記録はその点の少し左に、右端をそろえて出す。
    */
-  var tapDown = null;
   function reportTapAt(ev, x, y) {
     var t = ev.target;
     var a = largestMediaAt(x, y, null);
