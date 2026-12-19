@@ -56,6 +56,11 @@ class AppPrefs(context: Context) {
         get() = sp.getBoolean("layerModify", false)
         set(v) = sp.edit().putBoolean("layerModify", v).apply()
 
+    /** 層C の中: 公式ツールバーを隠し、目次・教材連携・前へ/次へをアプリ側のボタンにする。既定 OFF */
+    var hideOfficialToolbar: Boolean
+        get() = sp.getBoolean("hideOfficialToolbar", false)
+        set(v) = sp.edit().putBoolean("hideOfficialToolbar", v).apply()
+
     private fun strList(key: String): MutableList<String> = runCatching {
         val a = org.json.JSONArray(sp.getString(key, "[]")); MutableList(a.length()) { a.getString(it) }
     }.getOrDefault(mutableListOf())
@@ -312,6 +317,82 @@ object Injector {
             "if(/google/i.test(t)&&/ログイン|サインイン|sign ?in|log ?in|continue|続行|連携/i.test(t)){" +
             "var r=e.getBoundingClientRect();if(r.width>0&&r.height>0){e.click();return 'clicked';}}}" +
             "return 'none';}catch(e){return 'err'}})()"
+
+    /**
+     * 層C: 公式ツールバーを CSS で隠す（DOM からは消さない）。
+     * 公式のツールバー部品（タブ li.tab_li、#btnUndo/#btnRedo、#toolbarDeploy、img[alt=目次/教材連携/本棚]）の
+     * 共通の親をツールバーとみなし、data-cv-toolbar を付けて display:none にする。
+     * - スライドの「コンテンツ」「指針」「答」「詳解」や紙面（大きな canvas/画像）を含む要素は、ツールバーとみなさない。
+     * - 公式が描き直してもよいよう、見つかるまで・消えたら再度、短い間隔で探し直す。
+     * - html に cv-official-tb クラスがあるときは隠さない（アプリの「公式」ボタンで一時表示）。
+     * @param hide false なら一時表示（隠す CSS を無効にする）
+     */
+    fun toolbarScript(hide: Boolean): String = """
+        (function(hide){
+          try {
+            var de = document.documentElement;
+            if (hide) de.classList.remove('cv-official-tb'); else de.classList.add('cv-official-tb');
+            if (window.__cvTb) { window.__cvTb(); return window.__cvTbStatus || ''; }
+            function ensureStyle() {
+              if (document.getElementById('cv-tb-style')) return;
+              var st = document.createElement('style');
+              st.id = 'cv-tb-style';
+              st.textContent = 'html:not(.cv-official-tb) [data-cv-toolbar]{display:none!important}';
+              (document.head || document.documentElement).appendChild(st);
+            }
+            var SELS = ['li.tab_li', '#btnUndo', '#btnRedo', '#toolbarDeploy',
+              'img[alt="目次"]', 'img[alt="教材連携"]', 'img[alt="本棚へ戻る"]', 'img[alt="本棚"]'];
+            var KEEP = /^(指針|答|詳解|コンテンツ)${'$'}/;
+            function q(s) { try { return document.querySelector(s); } catch (e) { return null; } }
+            function lca(list) {
+              var a = list[0];
+              outer: for (; a; a = a.parentElement) {
+                for (var i = 1; i < list.length; i++) if (!a.contains(list[i])) continue outer;
+                return a;
+              }
+              return null;
+            }
+            function reason(root) {
+              if (!root || root === document.body || root === de) return 'ツールバーの範囲が広すぎる';
+              var r = root.getBoundingClientRect();
+              if (r.width > innerWidth * 0.5 && r.height > innerHeight * 0.5) return 'ツールバーが大きすぎる';
+              var all = root.querySelectorAll('*');
+              for (var i = 0; i < all.length; i++) {
+                var e = all[i];
+                var label = (e.getAttribute('alt') || (e.children.length ? '' : (e.textContent || ''))).trim();
+                if (KEEP.test(label)) return '「' + label + '」を含むため隠さない';
+                if (e.tagName === 'CANVAS' || e.tagName === 'IMG') {
+                  var b = e.getBoundingClientRect();
+                  if (b.width * b.height > innerWidth * innerHeight * 0.25) return '紙面を含むため隠さない';
+                }
+              }
+              return '';
+            }
+            function find() {
+              ensureStyle();
+              var cur = document.querySelector('[data-cv-toolbar]');
+              if (cur && cur.isConnected) return;
+              var list = SELS.map(q).filter(Boolean);
+              if (list.length < 2) { window.__cvTbStatus = 'ツールバーの部品が見つからない（' + list.length + '）'; return; }
+              var root = lca(list), why = reason(root);
+              if (why) { window.__cvTbStatus = why; return; }
+              root.setAttribute('data-cv-toolbar', '1');
+              window.__cvTbStatus = 'hidden';
+            }
+            window.__cvTb = find;
+            find();
+            var n = 0;
+            (function loop() { find(); n++; setTimeout(loop, n < 20 ? 500 : 2000); })();
+            return window.__cvTbStatus || '';
+          } catch (e) { return 'error: ' + e; }
+        })(${hide});
+    """.trimIndent()
+
+    /** 隠れた公式ボタン（img[alt=...]）を JS の click() で押す。見つからなければ "missing" */
+    fun clickOfficialScript(alt: String): String =
+        "(function(){try{var a=${JSONObject.quote(alt)};" +
+            "var e=document.querySelector('img[alt=\"'+a+'\"]');" +
+            "if(!e)return 'missing';e.click();return 'ok';}catch(x){return 'error'}})()"
 
     /** ブックマーク名の候補用に、画面上の見出しっぽい文字列を拾う（読み取るのはUIの文字だけ） */
     const val PAGE_INFO_SCRIPT =
