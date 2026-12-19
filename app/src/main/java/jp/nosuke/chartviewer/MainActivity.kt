@@ -77,6 +77,8 @@ class MainActivity : AppCompatActivity() {
         /** 層B: ページを最後に押した位置（直後にスライドが開いたら、その問題のボタンとして覚える） */
         var lastTap: JSONObject? = null
         var lastTapAt = 0L
+        /** タップ情報より先にスライドが開いたとき用（教材ID, 問題コード, 時刻） */
+        var pendingIcon: Triple<String, String, Long>? = null
 
         val url: String get() = (if (loaded) web.url else null)?.takeIf { !it.startsWith("about:") } ?: state.url
         val loc: Loc get() = Urls.parse(url)
@@ -589,7 +591,12 @@ class MainActivity : AppCompatActivity() {
      * 公式が「新しいタブ」で開こうとした URL や、アプリが開く URL の行き先を決める（§4.2）。
      * 本棚は1つ、紙面は教材ごとに1つ、スライドは教材ごとに1つのタブを使い回す。
      */
-    private fun routeOpen(url: String, source: Tab?) {
+    /**
+     * @param fromPage 公式ページ自身が開いた（赤い本アイコン・教材連携など）なら true。
+     *   このときだけ「問題コード → 紙面ページ」を覚える。番号ジャンプ・復習リスト等アプリから開いたときは、
+     *   たまたま開いていた別の紙面ページを覚えてしまうので覚えない。
+     */
+    private fun routeOpen(url: String, source: Tab?, fromPage: Boolean = false) {
         val uri = Uri.parse(url)
         if (uri.scheme != "http" && uri.scheme != "https") { if (handleNavigation(uri)) return }
         val loc = Urls.parse(url)
@@ -604,11 +611,13 @@ class MainActivity : AppCompatActivity() {
                 val code = loc.code
                 val book = loc.bookId
                 val page = src?.printPage
-                // 紙面から開いたスライドなら「問題コード → 見開き」を覚える（§5.2）
-                if (src?.kind == Kind.VIEWER && src.bookId == book && book != null &&
+                // 紙面のアイコンから開いたスライドなら「問題コード → 見開き」を覚える（§5.2）
+                if (fromPage && src?.kind == Kind.VIEWER && src.bookId == book && book != null &&
                     code != null && page != null && Codes.split(code) != null
                 ) store.putCodePage(code, book, page)
-                if (source != null && src?.kind == Kind.VIEWER && book != null && code != null) learnIconPin(source, book, code)
+                if (fromPage && source != null && src?.kind == Kind.VIEWER && src.bookId == book && book != null && code != null) {
+                    learnIconPin(source, book, code)
+                }
                 val t = tabs.firstOrNull { it.loc.kind == Kind.SLIDE && it.loc.bookId == book }
                 if (t != null) {
                     if (source != null && source !== t) t.originTabId = source.state.id
@@ -625,7 +634,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun openFromPopup(url: String, source: Tab) {
         when (Urls.parse(url).kind) {
-            Kind.SHELF, Kind.VIEWER, Kind.SLIDE -> routeOpen(url, source)
+            Kind.SHELF, Kind.VIEWER, Kind.SLIDE -> routeOpen(url, source, fromPage = true)
             else -> {
                 val uri = Uri.parse(url)
                 if (uri.scheme == "http" || uri.scheme == "https") {
@@ -660,9 +669,15 @@ class MainActivity : AppCompatActivity() {
      */
     private fun learnIconPin(source: Tab, book: String, code: String) {
         if (!prefs.layerOverlay || Codes.split(code) == null) return
-        val tap = source.lastTap ?: run { lastLearnNote = "${Codes.label(book, code)}: 直前のタップ情報なし"; return }
+        val tap = source.lastTap
         val age = System.currentTimeMillis() - source.lastTapAt
-        if (age > 4000) { lastLearnNote = "${Codes.label(book, code)}: タップから ${age / 1000} 秒経っていた"; return }
+        if (tap == null || age > 4000) {
+            // 公式が指を離す前にスライドを開いた場合、タップ情報はこの後に届く。届いたら覚える
+            source.pendingIcon = Triple(book, code, System.currentTimeMillis())
+            lastLearnNote = "${Codes.label(book, code)}: タップ情報を待っています"
+            return
+        }
+        source.pendingIcon = null
         source.lastTap = null
         if (store.livePins().any { it.number == code }) { lastLearnNote = "${Codes.label(book, code)}: 既にボタンあり"; return }
         lastLearnNote = "${Codes.label(book, code)}: ボタンを作成"
@@ -914,7 +929,8 @@ class MainActivity : AppCompatActivity() {
                 prefs.touchCode(book, code)
                 // 同じタブの中で紙面 → スライドに移った場合も、押したアイコンを覚える
                 val prev = tab.screens.lastOrNull()?.let { Urls.parse(it) }
-                if (prev?.kind == Kind.VIEWER && prev.bookId == book) {
+                val tappedJustNow = System.currentTimeMillis() - tab.lastTapAt < 4000
+                if (prev?.kind == Kind.VIEWER && prev.bookId == book && tappedJustNow && !tab.navigatingHistory) {
                     prev.printPage?.let { store.putCodePage(code, book, it) }
                     learnIconPin(tab, book, code)
                 }
@@ -1329,7 +1345,8 @@ class MainActivity : AppCompatActivity() {
     private fun backToViewer(t: Tab, book: String, code: String) {
         val cp = store.codePages[code]?.takeIf { !it.deleted }
         if (cp != null) { routeOpen(Urls.viewer(book, cp.page), t); return }
-        val origin = tabs.firstOrNull { it.state.id == t.originTabId }
+        toast("この問題の紙面ページはまだ分かりません（紙面の問題アイコンから開くと覚えます）")
+        val origin = tabs.firstOrNull { it.state.id == t.originTabId && it.loc.kind == Kind.VIEWER && it.loc.bookId == book }
         if (origin != null) { selectTab(tabs.indexOf(origin)); return }
         routeOpen(Urls.viewer(book), t)
     }
@@ -1479,7 +1496,15 @@ class MainActivity : AppCompatActivity() {
         when (m.optString("t")) {
             "hello" -> post(proxy, store.progressState(pinMode))
             "pinAt" -> if (currentTab === tab) placePin(tab, m)
-            "tap" -> { tab.lastTap = m; tab.lastTapAt = System.currentTimeMillis() }
+            "tap" -> {
+                tab.lastTap = m
+                tab.lastTapAt = System.currentTimeMillis()
+                val pend = tab.pendingIcon
+                if (pend != null && System.currentTimeMillis() - pend.third < 4000) {
+                    tab.pendingIcon = null
+                    learnIconPin(tab, pend.first, pend.second)
+                }
+            }
             "mark" -> {
                 val id = m.optString("id")
                 val pin = store.pins[m.optString("pinId")]
@@ -1936,6 +1961,15 @@ class MainActivity : AppCompatActivity() {
             items += ("　数研アカウントで自動入力: " + onOff(prefs.autoLogin)) to { toggleAutoLogin() }
         }
         if (prefs.layerOverlay) items += "紙面ボタンの診断（表示されないとき）" to { diagDialog() }
+        items += "問題と紙面ページの対応をリセット（ずれているとき）" to {
+            AlertDialog.Builder(this)
+                .setMessage("覚えた「問題 → 紙面ページ」の対応（${store.codePages.values.count { !it.deleted }} 件）を消します。記録（⭕🔺❌）としおりは残ります。紙面の問題アイコンから問題を開くと、また覚えます。")
+                .setPositiveButton("リセット") { _, _ ->
+                    store.codePages.keys.toList().forEach { store.deleteCodePage(it) }
+                    refreshBars(); toast("リセットしました")
+                }
+                .setNegativeButton("やめる", null).show()
+        }
         items += "ログアウト（Cookie削除）" to { logoutDialog() }
         AlertDialog.Builder(this)
             .setTitle("開発者設定")
