@@ -239,9 +239,17 @@
           if (r.width > 20 && r.height > 20) {
             var x = r.left + n.pin.x * r.width, y = r.top + n.pin.y * r.height;
             if (x > -60 && y > -30 && x < innerWidth + 400 && y < innerHeight + 10) {
-              // align=right: 問題アイコンの左に、右端をそろえて置く
-              if (n.pin.anchor && n.pin.anchor.align === 'right') x -= n.el.offsetWidth + 4;
-              n.el.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y - n.el.offsetHeight / 2) + 'px)';
+              var al = n.pin.anchor && n.pin.anchor.align, tx, ty;
+              if (al === 'below') {
+                // 問題アイコンの真下に、中央をそろえて置く
+                tx = x - n.el.offsetWidth / 2; ty = y + 2;
+              } else if (al === 'right') {
+                // 以前の版で覚えたボタン（アイコンの左端・縦中央）も、アイコンの下に出す
+                tx = x + 12 - n.el.offsetWidth / 2; ty = y + 14;
+              } else {
+                tx = x; ty = y - n.el.offsetHeight / 2;
+              }
+              n.el.style.transform = 'translate(' + Math.round(tx) + 'px,' + Math.round(ty) + 'px)';
               show = true;
             }
           }
@@ -253,8 +261,8 @@
         var v = vnodes[c], tr = v.target.isConnected ? v.target.getBoundingClientRect() : null;
         var vis = tr && tr.width > 0 && tr.bottom > 0 && tr.top < innerHeight;
         if (vis) {
-          v.el.style.transform = 'translate(' + Math.round(tr.left - v.el.offsetWidth - 4) + 'px,' +
-            Math.round(tr.top + tr.height / 2 - v.el.offsetHeight / 2) + 'px)';
+          v.el.style.transform = 'translate(' + Math.round(tr.left + tr.width / 2 - v.el.offsetWidth / 2) + 'px,' +
+            Math.round(tr.bottom + 2) + 'px)';
         }
         var vd = vis ? 'flex' : 'none';
         if (v.el.style.display !== vd) v.el.style.display = vd;
@@ -481,19 +489,19 @@
     if (!a) { lastTapNote = '押した場所の下に紙面（canvas/画像）が見つからない（' + (t && t.tagName) + '）'; return; }
     var ar = a.getBoundingClientRect();
     if (ar.width < 80 || ar.height < 80) { lastTapNote = '下の紙面が小さすぎる'; return; }
-    // 押したのが小さな DOM 要素ならその左端、canvas 上ならアイコンの幅ぶん（約16px）左
-    var left = x - 16;
+    // 記録はアイコンの真下に出す。押したのが小さな要素ならその中心と下端、分からなければ押した点の約14px下
+    var cx = x, bottom = y + 14;
     if (t && t !== a && t.getBoundingClientRect) {
       var r = t.getBoundingClientRect();
-      if (r.width > 0 && r.width <= 160 && r.height <= 160) left = r.left;
+      if (r.width > 0 && r.width <= 160 && r.height <= 160) { cx = r.left + r.width / 2; bottom = r.bottom; }
     }
     var d = describe(a);
-    d.align = 'right';
+    d.align = 'below';
     lastTapNote = '送信: ' + a.tagName + ' ' + Math.round(ar.width) + 'x' + Math.round(ar.height) +
       ' の (' + Math.round(x - ar.left) + ',' + Math.round(y - ar.top) + ')';
     send({
       t: 'tap', url: cleanUrl(), page: pageKey(), anchor: d,
-      x: (left - ar.left) / ar.width, y: (y - ar.top) / ar.height
+      x: (cx - ar.left) / ar.width, y: (bottom - ar.top) / ar.height
     });
   }
 

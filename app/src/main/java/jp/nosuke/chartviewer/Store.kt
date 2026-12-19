@@ -202,7 +202,7 @@ class Store(context: Context) {
             val isNew = Codes.split(p.number) != null && p.material.startsWith("S")
             val anchor = runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject())
             // 問題アイコンの左に置くボタンは、問題名を省いて記録だけを出す
-            val besideIcon = anchor.optString("align") == "right"
+            val besideIcon = anchor.optString("align") in setOf("right", "below")
             val chips = JSONArray()
             (if (isNew) subsOf(p.number) else p.subs.ifEmpty { listOf("") }).forEachIndexed { i, sub ->
                 val id = if (isNew) recordId(p.number, sub) else "${p.material}|${p.number}|$sub"
