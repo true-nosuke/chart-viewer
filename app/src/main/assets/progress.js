@@ -22,6 +22,8 @@
 
   var CSS =
     '#cv-layer .cv-pin{position:fixed;left:0;top:0;display:flex;gap:3px;pointer-events:auto;will-change:transform}' +
+    // アイコンの下に出す記録は、小問ごとに縦に並べる
+    '#cv-layer .cv-pin.cv-col{flex-direction:column;align-items:center}' +
     '#cv-layer .cv-chip{font:600 12px/1.25 -apple-system,"Noto Sans JP",sans-serif;background:rgba(255,255,255,.95);' +
     'color:#0d2a5c;border:1.5px solid #1E4FA3;border-radius:11px;padding:2px 7px;white-space:nowrap;' +
     'box-shadow:0 1px 3px rgba(0,0,0,.25);user-select:none;-webkit-user-select:none}' +
@@ -203,6 +205,8 @@
         layer.appendChild(n.el);
       }
       n.pin = p; n.at = 0;
+      var al = p.anchor && p.anchor.align;
+      n.el.className = 'cv-pin' + (al === 'below' || al === 'right' ? ' cv-col' : '');
       n.el.textContent = '';
       chipsOf(p).forEach(function (ch) {
         var e = (S.rec[ch.id] || [])[0];
@@ -467,7 +471,7 @@
       var v = vnodes[m[0]];
       if (!v) {
         v = vnodes[m[0]] = { el: document.createElement('div'), target: e };
-        v.el.className = 'cv-pin'; v.el.style.display = 'none';
+        v.el.className = 'cv-pin cv-col'; v.el.style.display = 'none';
         layer.appendChild(v.el);
         fillVirtual(v, m[0]);
       }
