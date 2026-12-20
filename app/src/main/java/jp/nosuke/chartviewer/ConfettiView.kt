@@ -98,8 +98,8 @@ class ConfettiView(context: Context) : View(context) {
         }
         sub = when (mark) {
             "⭕" -> if (todayOk >= 2) "今日 ${todayOk} 個目の ⭕" else "今日はじめての ⭕"
-            "🔺" -> "3日後にもう一度"
-            else -> "明日の復習リストに入れたよ"
+            "🔺" -> "次はきっと ⭕"
+            else -> "解き直せば力になる"
         }
         captionPaint.textSize = 30 * density
         stampPaint.textSize = 120 * density

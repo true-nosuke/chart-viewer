@@ -37,9 +37,6 @@ class Shiori(val bookId: String, val slot: Int, var page: Int, var updatedAt: Lo
 /** v0.5: 教材ごとに学習した問題コードの接頭辞と種別の文字 */
 class Learned(val bookId: String, var prefix: String, val letters: MutableSet<String>, var updatedAt: Long)
 
-/** 復習リストの1件 */
-class ReviewItem(val record: ProblemRecord, val due: java.time.LocalDate)
-
 /** 1回分の記録（日付と ⭕🔺❌） */
 data class MarkEntry(val date: String, val mark: String)
 
@@ -326,33 +323,6 @@ class Store(context: Context) {
     /** 最後に記録した問題（「続きから」用） */
     fun lastRecorded(): ProblemRecord? =
         problems.values.filter { !it.deleted && !isLegacy(it) && it.entries.isNotEmpty() }.maxByOrNull { it.updatedAt }
-
-    /**
-     * §5.4 復習リスト。最新が ❌ → 1・3・7日後、🔺 → 3・7日後（❌🔺 が続いた回数で伸ばす）。
-     * ❌🔺 のあとに初めて ⭕ → 14日後に一度確認。それ以外の ⭕ は対象外。
-     */
-    fun reviewItems(): List<ReviewItem> {
-        val out = mutableListOf<ReviewItem>()
-        for (r in problems.values) {
-            if (r.deleted || isLegacy(r) || r.entries.isEmpty()) continue
-            val last = r.entries.last()
-            val lastDate = runCatching { java.time.LocalDate.parse(last.date) }.getOrNull() ?: continue
-            val days: Long? = when (last.mark) {
-                "❌", "🔺" -> {
-                    val streak = r.entries.reversed().takeWhile { it.mark != "⭕" }.size
-                    val steps = if (last.mark == "❌") listOf(1L, 3L, 7L) else listOf(3L, 7L)
-                    steps[minOf(streak - 1, steps.size - 1)]
-                }
-                else -> {
-                    val okStreak = r.entries.reversed().takeWhile { it.mark == "⭕" }.size
-                    val hadMiss = r.entries.size > okStreak
-                    if (hadMiss && okStreak == 1) 14L else null
-                }
-            }
-            if (days != null) out += ReviewItem(r, lastDate.plusDays(days))
-        }
-        return out.sortedWith(compareBy({ it.due }, { it.record.id }))
-    }
 
     fun putInk(pageKey: String, strokes: List<Stroke>) {
         ink[pageKey] = Ink(pageKey, strokes.toMutableList(), System.currentTimeMillis())

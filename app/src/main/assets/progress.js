@@ -27,6 +27,9 @@
     '#cv-layer .cv-chip{font:600 12px/1.25 -apple-system,"Noto Sans JP",sans-serif;background:rgba(255,255,255,.95);' +
     'color:#0d2a5c;border:1.5px solid #1E4FA3;border-radius:11px;padding:2px 7px;white-space:nowrap;' +
     'box-shadow:0 1px 3px rgba(0,0,0,.25);user-select:none;-webkit-user-select:none}' +
+    '#cv-layer .cv-pin{touch-action:none}' +
+    '#cv-layer .cv-pin.cv-drag{opacity:.85;filter:drop-shadow(0 4px 8px rgba(0,0,0,.35))}' +
+    '#cv-layer .cv-pin.cv-drag .cv-chip{border-color:#ff9800;transform:scale(1.08)}' +
     '#cv-layer .cv-chip .cv-d{font-weight:400;color:#556;margin-left:3px;font-size:11px}' +
     '#cv-layer .cv-tip{position:fixed;left:0;top:0;pointer-events:auto;background:#fff;border-radius:14px;' +
     'box-shadow:0 4px 18px rgba(0,0,0,.32);padding:6px;display:flex;flex-direction:column;gap:4px}' +
@@ -234,6 +237,7 @@
       var now = Date.now();
       for (var k in nodes) {
         var n = nodes[k];
+        if (n === (drag && drag.n)) continue; // 動かしている最中は指に追従させる
         if (!n.anchor || !n.anchor.isConnected || now - n.at > 1000) {
           n.anchor = findAnchor(n.pin); n.at = now;
         }
@@ -412,14 +416,88 @@
   }
 
   // ページ側より先に受け取るため、document-start で window の capture に登録する
+  // ---------------- 長押しで記録の位置を動かす ----------------
+
+  var drag = null, press = null, suppressClickUntil = 0;
+
+  function nodeOfChip(t) {
+    var chip = t.closest && t.closest('.cv-chip');
+    if (!chip) return null;
+    var id = chip.dataset.pin || '';
+    return id.indexOf('v:') === 0 ? null : nodes[id] || null; // ページ内リンクから出した記録は動かせない
+  }
+
+  function startDrag(n, p) {
+    closeTip();
+    var r = n.el.getBoundingClientRect();
+    drag = { n: n, dx: p.x - r.left, dy: p.y - r.top };
+    n.el.classList.add('cv-drag');
+  }
+
+  function moveDrag(p) {
+    drag.n.el.style.transform = 'translate(' + Math.round(p.x - drag.dx) + 'px,' + Math.round(p.y - drag.dy) + 'px)';
+  }
+
+  /** 置いた位置を「紙面に対する、記録の上端中央」に直して保存する（以後はアイコンの下と同じ置き方） */
+  function endDrag() {
+    var n = drag.n;
+    drag = null;
+    n.el.classList.remove('cv-drag');
+    var a = n.anchor;
+    if (!a) return;
+    var ar = a.getBoundingClientRect(), r = n.el.getBoundingClientRect();
+    if (ar.width < 1 || ar.height < 1) return;
+    var x = (r.left + r.width / 2 - ar.left) / ar.width, y = (r.top - 2 - ar.top) / ar.height;
+    n.pin.x = x; n.pin.y = y;
+    n.pin.anchor = n.pin.anchor || {};
+    n.pin.anchor.align = 'below';
+    n.el.classList.add('cv-col');
+    send({ t: 'pinMove', pinId: n.pin.id, x: x, y: y });
+  }
+
+  window.addEventListener('pointermove', function (ev) {
+    try {
+      var p = point(ev);
+      if (!p) return;
+      if (drag) { moveDrag(p); ev.stopImmediatePropagation(); if (ev.cancelable) ev.preventDefault(); return; }
+      if (press && Math.abs(p.x - press.x) + Math.abs(p.y - press.y) > 10) { clearTimeout(press.timer); press = null; }
+    } catch (e) {}
+  }, { capture: true, passive: false });
+  window.addEventListener('touchmove', function (ev) {
+    if (drag) { ev.stopImmediatePropagation(); if (ev.cancelable) ev.preventDefault(); }
+  }, { capture: true, passive: false });
+  window.addEventListener('pointercancel', function () {
+    if (press) { clearTimeout(press.timer); press = null; }
+    if (drag) endDrag();
+  }, true);
+
   ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']
     .forEach(function (type) {
       window.addEventListener(type, function (ev) {
         try {
           var t = ev.target;
+          if (drag && (type === 'pointerup' || type === 'touchend' || type === 'mouseup')) {
+            ev.stopImmediatePropagation();
+            if (type === 'pointerup' || !('PointerEvent' in window)) { endDrag(); suppressClickUntil = Date.now() + 600; }
+            return;
+          }
           if (t && t.closest && t.closest('#cv-layer')) {
             ev.stopImmediatePropagation();
-            if (type === 'click') { ev.preventDefault(); onUiClick(t); }
+            if (type === 'pointerdown') {
+              var n0 = nodeOfChip(t), p0d = point(ev);
+              if (n0 && p0d) {
+                press = { x: p0d.x, y: p0d.y };
+                press.timer = setTimeout(function () { if (press) { startDrag(n0, press); press = null; } }, 450);
+              }
+            } else if (type === 'pointerup') {
+              if (press) { clearTimeout(press.timer); press = null; }
+            } else if (type === 'contextmenu') {
+              if (ev.cancelable) ev.preventDefault(); // 長押しメニューを出さない
+            } else if (type === 'click') {
+              ev.preventDefault();
+              if (Date.now() < suppressClickUntil) return; // 動かし終えた直後のタップは無視
+              onUiClick(t);
+            }
             return;
           }
           if (S.pinMode) { handlePinMode(ev, type); return; }

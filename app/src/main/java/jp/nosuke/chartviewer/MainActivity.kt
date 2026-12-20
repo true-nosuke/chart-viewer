@@ -97,7 +97,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backButton: TextView
     private lateinit var forwardButton: TextView
     private lateinit var panelButton: TextView
-    private lateinit var reviewButton: TextView
     /** 層C「公式ツールバーを隠す」のときだけ作るボタン */
     private val officialButtons = mutableListOf<Pair<TextView, Set<Kind>>>()
     private var officialToggle: TextView? = null
@@ -250,13 +249,12 @@ class MainActivity : AppCompatActivity() {
         backButton.setOnLongClickListener { pageHistoryDialog(); true }
         forwardButton = toolButton("→", "次の画面") { currentTab?.let { screenForward(it) } }
         panelButton = toolButton("問", "この見開きの問題") { setPanel(!panelOpen) }
-        reviewButton = toolButton("復", "復習リスト") { reviewDialog() }
         val more = toolButton("⋮", "メニュー") {}
         more.setOnClickListener { showMenu(it) }
         val actions = mutableListOf(
             toolButton("🔍", "番号ジャンプ") { jumpBoard() },
             toolButton("🔖", "しおり") { shioriDialog() },
-            panelButton, reviewButton,
+            panelButton,
         )
         // 層C: 公式ツールバーを隠したときの代わりのボタン（層C が OFF なら作らない）
         if (officialToolbarHidden()) {
@@ -449,14 +447,11 @@ class MainActivity : AppCompatActivity() {
         forwardButton.alpha = if (t?.forward?.isNotEmpty() == true) 1f else 0.35f
     }
 
-    /** タブ・URL が変わったときに、記録バー・問題パネル・復習の件数を作り直す */
+    /** タブ・URL が変わったときに、記録バー・問題パネルを作り直す */
     private fun refreshBars() {
         if (!::recordBar.isInitialized) return
         refreshRecordBar()
         refreshPanel()
-        val today = LocalDate.now()
-        val due = store.reviewItems().count { !it.due.isAfter(today) }
-        reviewButton.text = if (due > 0) "復$due" else "復"
         panelButton.alpha = if (currentTab?.loc?.kind == Kind.VIEWER) 1f else 0.35f
         val kind = currentTab?.loc?.kind
         officialButtons.forEach { (b, kinds) -> b.alpha = if (kind in kinds) 1f else 0.35f }
@@ -591,7 +586,7 @@ class MainActivity : AppCompatActivity() {
      */
     /**
      * @param fromPage 公式ページ自身が開いた（赤い本アイコン・教材連携など）なら true。
-     *   このときだけ「問題コード → 紙面ページ」を覚える。番号ジャンプ・復習リスト等アプリから開いたときは、
+     *   このときだけ「問題コード → 紙面ページ」を覚える。番号ジャンプ・進捗一覧などアプリから開いたときは、
      *   たまたま開いていた別の紙面ページを覚えてしまうので覚えない。
      */
     private fun routeOpen(url: String, source: Tab?, fromPage: Boolean = false) {
@@ -1507,30 +1502,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =====================================================================
-    // 復習リスト（§5.4）・進捗一覧
+    // 進捗一覧
     // =====================================================================
-
-    private fun reviewDialog() {
-        val items = store.reviewItems()
-        if (items.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("復習リスト")
-                .setMessage("復習する問題はありません。❌ や 🔺 を付けた問題が、解き直す日に出てきます。")
-                .setPositiveButton("OK", null).show()
-            return
-        }
-        val today = LocalDate.now()
-        val labels = items.map { item ->
-            val r = item.record
-            val last = r.entries.last()
-            val head = if (!item.due.isAfter(today)) "【今日】" else "（${item.due.monthValue}/${item.due.dayOfMonth}）"
-            "$head ${Codes.label(r.material, r.number)}${r.sub}   ${last.mark}${store.shortDate(last.date)}"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("復習リスト（今日 ${items.count { !it.due.isAfter(today) }} 問）")
-            .setItems(labels) { _, i -> openProblem(items[i].record.material, items[i].record.number) }
-            .setNegativeButton("閉じる", null)
-            .show()
-    }
 
     private fun progressListDialog() {
         val list = store.liveProblems()
@@ -1567,6 +1540,14 @@ class MainActivity : AppCompatActivity() {
         if (tab.proxies.none { it === proxy }) tab.proxies += proxy
         when (m.optString("t")) {
             "hello" -> post(proxy, store.progressState(false))
+            "pinMove" -> store.pins[m.optString("pinId")]?.let { p ->
+                // 長押しで動かした位置を保存（以後は「記録の上端中央」として扱う）
+                p.x = m.optDouble("x"); p.y = m.optDouble("y")
+                val anchor = runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject())
+                p.anchor = anchor.put("align", "below").toString()
+                store.putPin(p)
+                broadcastProgress()
+            }
             "tap" -> {
                 tab.lastTap = m
                 tab.lastTapAt = System.currentTimeMillis()
