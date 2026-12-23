@@ -60,6 +60,11 @@ import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
+    private companion object {
+        /** 読み込んだままにしておくタブの数 */
+        const val MAX_LOADED_TABS = 8
+    }
+
     private inner class Tab(val state: TabState, val chip: TextView) {
         lateinit var web: WebView
         var loaded = false
@@ -83,7 +88,18 @@ class MainActivity : AppCompatActivity() {
         var pendingIcon: Triple<String, String, Long>? = null
 
         val url: String get() = (if (loaded) web.url else null)?.takeIf { !it.startsWith("about:") } ?: state.url
-        val loc: Loc get() = Urls.parse(url)
+        private var locUrl: String? = null
+        private var locCache = Loc(Kind.OTHER)
+        /** 何度も使うので、URL が変わったときだけ解析する */
+        val loc: Loc get() {
+            val u = url
+            if (u != locUrl) { locUrl = u; locCache = Urls.parse(u) }
+            return locCache
+        }
+        /** タブの見た目が前と同じなら描き直さない */
+        var chipSignature = ""
+        /** 裏にいる間に記録が変わった（前に出たときに送る） */
+        var progressStale = false
     }
 
     private lateinit var store: Store
@@ -149,6 +165,7 @@ class MainActivity : AppCompatActivity() {
         store = Store(this).also { it.load() }
         sync = SyncManager(this, store, prefs)
         store.onChanged = { sync.scheduleUpload() }
+        store.onSessionChanged = { sync.scheduleLazyUpload() }
         sync.onStatus = { lastSyncMessage = it }
         sync.onMerged = { changed ->
             if ("settings" in changed) applySettings()
@@ -193,6 +210,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         CookieManager.getInstance().flush()
         persistTabs()
+        store.flush()
         tabs.forEach { it.web.onPause() }
         sync.flushIfDirty()
     }
@@ -207,6 +225,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        root.removeCallbacks(loadNextTab)
+        sync.close()
+        store.close()
         tabs.forEach { runCatching { it.web.destroy() } }
         super.onDestroy()
     }
@@ -469,12 +490,24 @@ class MainActivity : AppCompatActivity() {
 
         val states = store.tabs.filter { it.url.isNotBlank() }
             .ifEmpty { listOf(TabState(title = "本棚", url = Urls.SHELF)) }
-        states.forEach { s ->
-            val t = addTab(s.copy())
+        states.forEach { addTab(it.copy()) }
+        selectTab(store.activeTab.coerceIn(0, tabs.size - 1))
+        root.removeCallbacks(loadNextTab)
+        root.postDelayed(loadNextTab, 3000)
+    }
+
+    /**
+     * 見ているタブを先に読み込み、残りは1つずつ間をあけて裏で読み込む（起動時に全部を同時に読まない）。
+     * 読み終わっていないタブを押したときは、その場で読み込む。
+     */
+    private val loadNextTab = object : Runnable {
+        override fun run() {
+            if (isDestroyed || tabs.count { it.loaded } >= MAX_LOADED_TABS) return
+            val t = tabs.firstOrNull { !it.loaded } ?: return
             t.loaded = true
             t.web.loadUrl(t.state.url)
+            root.postDelayed(this, 2000)
         }
-        selectTab(store.activeTab.coerceIn(0, tabs.size - 1))
     }
 
     private fun addTab(state: TabState): Tab {
@@ -524,9 +557,12 @@ class MainActivity : AppCompatActivity() {
     private fun refreshChip(tab: Tab) {
         val active = tabs.indexOf(tab) == current
         if (!tab.state.customTitle) tab.state.title = autoTitle(tab)
-        tab.chip.text = tab.state.title.take(14)
         val loc = tab.loc
         val icon = if (loc.kind == Kind.VIEWER || loc.kind == Kind.SLIDE) Books.icon(loc.bookId) else R.drawable.fav_sviewer
+        val signature = "${tab.state.title}|$icon|$active|${loc.kind == Kind.SLIDE}"
+        if (signature == tab.chipSignature) return
+        tab.chipSignature = signature
+        tab.chip.text = tab.state.title.take(14)
         ContextCompat.getDrawable(this, icon)?.let { d ->
             d.setBounds(0, 0, 20.dp(), 20.dp())
             tab.chip.setCompoundDrawablesRelative(d, null, null, null)
@@ -539,14 +575,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 全タブを VISIBLE のまま重ね、選んだタブを最前面に出す（切り替えで再読み込みしない） */
+    /**
+     * 全タブを VISIBLE のまま重ね、選んだタブを最前面に出す（切り替えで再読み込みしない）。
+     * 裏のタブは透明にして描画を省く。ページ側には「非表示」と伝わらないので、公式の再読み込みは起きない。
+     */
     private fun selectTab(index: Int) {
         if (index !in tabs.indices) return
         current = index
-        tabs.forEach { refreshChip(it) }
         val t = tabs[index]
+        tabs.forEach {
+            refreshChip(it)
+            it.web.alpha = if (it === t) 1f else 0f
+            if (it !== t) postActive(it, false)
+        }
         t.lastUsed = System.currentTimeMillis()
         t.web.bringToFront()
+        if (t.progressStale) { t.progressStale = false; postProgress(t) }
+        postActive(t, true)
         if (!t.loaded) { t.loaded = true; t.web.loadUrl(t.state.url) }
         tabStrip.post { tabScroll.smoothScrollTo(t.chip.left - 24.dp(), 0) }
         updateNavButtons()
@@ -558,7 +603,7 @@ class MainActivity : AppCompatActivity() {
     /** 読み込み済みのタブが8つを超えたら、一番長く使っていないタブを休止させる */
     private fun suspendOldTabs() {
         val loaded = tabs.filter { it.loaded }
-        if (loaded.size <= 8) return
+        if (loaded.size <= MAX_LOADED_TABS) return
         val victim = loaded.filter { it !== currentTab }.minByOrNull { it.lastUsed } ?: return
         victim.loaded = false
         victim.proxies.clear()
@@ -737,10 +782,7 @@ class MainActivity : AppCompatActivity() {
         val sig = states.joinToString("|") { "${it.id},${it.title},${it.url},${it.customTitle}" } + "#$current"
         if (sig == lastTabsSignature) return
         lastTabsSignature = sig
-        store.tabs = states.toMutableList()
-        store.activeTab = current
-        store.sessionUpdatedAt = System.currentTimeMillis()
-        store.save()
+        store.setSession(states, current)
     }
 
     // =====================================================================
@@ -868,7 +910,8 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPageFinished(view: WebView, url: String) {
             injectAll(view, url)
-            CookieManager.getInstance().flush()
+            // 書き出しは終わるまで待たされるので裏のスレッドで行う
+            runCatching { io.execute { CookieManager.getInstance().flush() } }
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
@@ -1107,6 +1150,7 @@ class MainActivity : AppCompatActivity() {
         tab.proxies.clear()
         tab.web = createWebView(tab)
         webContainer.addView(tab.web, if (idx >= 0) idx else 0, matchParent())
+        tab.web.alpha = if (currentTab === tab) 1f else 0f
         if (currentTab === tab) tab.web.bringToFront()
         if (tab.loaded) tab.web.loadUrl(tab.state.url)
     }
@@ -1539,7 +1583,10 @@ class MainActivity : AppCompatActivity() {
         val m = runCatching { JSONObject(data) }.getOrNull() ?: return
         if (tab.proxies.none { it === proxy }) tab.proxies += proxy
         when (m.optString("t")) {
-            "hello" -> post(proxy, store.progressState(false))
+            "hello" -> {
+                post(proxy, store.progressState(Urls.parse(m.optString("url")).bookId ?: tab.loc.bookId))
+                post(proxy, activeMessage(currentTab === tab))
+            }
             "pinMove" -> store.pins[m.optString("pinId")]?.let { p ->
                 // 長押しで動かした位置を保存（以後は「記録の上端中央」として扱う）
                 p.x = m.optDouble("x"); p.y = m.optDouble("y")
@@ -1595,8 +1642,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun broadcastProgress() {
         if (!prefs.layerOverlay) return
-        val s = store.progressState(false)
-        tabs.forEach { t -> t.proxies.toList().forEach { post(it, s) } }
+        // 見ているタブにだけすぐ送り、裏のタブには前に出たときに送る
+        tabs.forEach { if (it === currentTab) postProgress(it) else it.progressStale = true }
+    }
+
+    private fun postProgress(t: Tab) {
+        if (t.proxies.isEmpty()) return
+        val s = store.progressState(t.loc.bookId)
+        t.proxies.toList().forEach { post(it, s) }
+    }
+
+    private fun activeMessage(on: Boolean) = JSONObject().put("t", "active").put("on", on).toString()
+
+    /** 裏のタブで記録の位置合わせを止める／前に出たら再開する */
+    private fun postActive(t: Tab, on: Boolean) {
+        val msg = activeMessage(on)
+        t.proxies.toList().forEach { post(it, msg) }
     }
 
     private fun editPin(p: Pin) {

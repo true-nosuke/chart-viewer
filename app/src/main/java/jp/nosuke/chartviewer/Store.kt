@@ -1,10 +1,14 @@
 package jp.nosuke.chartviewer
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /*
  * 端末内DB（正）。仕様書 §9「ローカル優先」。
@@ -107,17 +111,67 @@ class Store(context: Context) {
 
     /** 保存のたびに呼ばれる（同期のアップロード予約に使う） */
     var onChanged: (() -> Unit)? = null
+    var onSessionChanged: (() -> Unit)? = null
 
     fun load() {
         if (!file.exists()) return
         runCatching { mergeFrom(JSONObject(file.readText())) }
     }
 
+    // ---------- 保存 ----------
+    // 変更が続くとき（ページめくりなど）に何度も書かないよう 0.4 秒まとめ、文字列化と書き込みは裏のスレッドで行う。
+
+    private val main = Handler(Looper.getMainLooper())
+    private val writer = Executors.newSingleThreadExecutor()
+    private var saveScheduled = false
+    private val saveTask = Runnable { writeNow() }
+
+    /** main スレッドから呼ぶ */
     fun save(notify: Boolean = true) {
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(toJson().toString())
-        tmp.renameTo(file)
+        if (!saveScheduled) {
+            saveScheduled = true
+            main.postDelayed(saveTask, 400)
+        }
         if (notify) onChanged?.invoke()
+    }
+
+    private fun writeNow() {
+        saveScheduled = false
+        val json = toJson()
+        runCatching {
+            writer.execute {
+                runCatching {
+                    val tmp = File(file.parentFile, file.name + ".tmp")
+                    tmp.writeText(json.toString())
+                    tmp.renameTo(file)
+                }
+            }
+        }
+    }
+
+    /** まだ書いていない変更を書き終えるまで待つ（アプリが裏に回るとき） */
+    fun flush() {
+        if (saveScheduled) {
+            main.removeCallbacks(saveTask)
+            writeNow()
+        }
+        runCatching { writer.submit {}.get(3, TimeUnit.SECONDS) }
+    }
+
+    /** 画面が破棄されたあとに、古い内容で上書きしないようにする */
+    fun close() {
+        main.removeCallbacks(saveTask)
+        saveScheduled = false
+        writer.shutdown()
+    }
+
+    /** タブ構成・開いているページ。頻繁に変わるので、同期は急がない */
+    fun setSession(tabs: List<TabState>, active: Int) {
+        this.tabs = tabs.toMutableList()
+        activeTab = active
+        sessionUpdatedAt = System.currentTimeMillis()
+        save(notify = false)
+        onSessionChanged?.invoke()
     }
 
     // ---------- 設定（端末間で同期するもの） ----------
@@ -133,32 +187,11 @@ class Store(context: Context) {
 
     // ---------- 便利関数 ----------
 
-    fun liveBookmarks(): List<Bookmark> =
-        bookmarks.values.filter { !it.deleted }
-            .sortedWith(compareBy<Bookmark> { it.material }.thenBy { numberSortKey(it.number) })
-
     fun livePins(): List<Pin> = pins.values.filter { !it.deleted }
 
     fun liveProblems(): List<ProblemRecord> =
         problems.values.filter { !it.deleted && it.entries.isNotEmpty() }
             .sortedWith(compareBy<ProblemRecord> { it.material }.thenBy { numberSortKey(it.number) }.thenBy { it.sub })
-
-    fun materials(): List<String> =
-        (bookmarks.values.filter { !it.deleted }.map { it.material } +
-            pins.values.filter { !it.deleted }.map { it.material } +
-            tabs.filter { it.customTitle }.map { it.title })
-            .filter { it.isNotBlank() }.distinct().sorted()
-
-    fun putBookmark(b: Bookmark) {
-        b.updatedAt = System.currentTimeMillis()
-        bookmarks[b.id] = b
-        save()
-    }
-
-    fun deleteBookmark(id: String) {
-        bookmarks[id]?.let { it.deleted = true; it.updatedAt = System.currentTimeMillis() }
-        save()
-    }
 
     /** 今日の記録を付ける。同じ日に付け直したら上書き（押し間違い対策） */
     fun addMark(id: String, material: String, number: String, sub: String, mark: String) {
@@ -192,10 +225,15 @@ class Store(context: Context) {
         save()
     }
 
-    /** progress.js（層B）に渡す状態。ボタン（チップ）ごとの記録ID と表示名はアプリ側で決める */
-    fun progressState(pinMode: Boolean): String {
+    /**
+     * progress.js（層B）に渡す状態。ボタン（チップ）ごとの記録ID と表示名はアプリ側で決める。
+     * ボタンは、そのページの教材（bookId）のものだけを渡す（旧形式で教材が分からないものは常に渡す）。
+     */
+    fun progressState(bookId: String?): String {
         val pinArr = JSONArray()
-        livePins().forEach { p ->
+        livePins().filter {
+            bookId == null || it.material == bookId || !it.material.startsWith("S") || it.page.contains("id=$bookId")
+        }.forEach { p ->
             val isNew = Codes.split(p.number) != null && p.material.startsWith("S")
             val anchor = runCatching { JSONObject(p.anchor) }.getOrDefault(JSONObject())
             // 問題アイコンの左に置くボタンは、問題名を省いて記録だけを出す
@@ -222,7 +260,7 @@ class Store(context: Context) {
             })
         }
         return JSONObject()
-            .put("t", "state").put("pinMode", pinMode)
+            .put("t", "state")
             .put("today", shortDate(java.time.LocalDate.now().toString()))
             .put("pins", pinArr).put("records", rec)
             .put("subs", JSONObject().apply { subCounts.forEach { (c, v) -> put(c, v.first) } })
@@ -324,12 +362,28 @@ class Store(context: Context) {
     fun lastRecorded(): ProblemRecord? =
         problems.values.filter { !it.deleted && !isLegacy(it) && it.entries.isNotEmpty() }.maxByOrNull { it.updatedAt }
 
-    fun putInk(pageKey: String, strokes: List<Stroke>) {
-        ink[pageKey] = Ink(pageKey, strokes.toMutableList(), System.currentTimeMillis())
-        save()
-    }
-
     // ---------- JSON ----------
+
+    /** 廃止した手書きのデータ。画面には出さないが消さずに持ち続ける。変わらないので JSON は使い回す */
+    private var inkJson: JSONArray? = null
+
+    private fun inkToJson() = JSONArray().apply {
+        ink.values.forEach { i ->
+            put(JSONObject().apply {
+                put("pageKey", i.pageKey); put("updatedAt", i.updatedAt)
+                put("strokes", JSONArray().apply {
+                    i.strokes.forEach { s ->
+                        put(JSONObject().apply {
+                            put("c", s.color); put("w", s.widthDp.toDouble())
+                            put("p", JSONArray().apply {
+                                s.points.forEach { v -> put(Math.round(v * 10000.0) / 10000.0) }
+                            })
+                        })
+                    }
+                })
+            })
+        }
+    }
 
     fun toJson(): JSONObject {
         val root = JSONObject()
@@ -364,23 +418,7 @@ class Store(context: Context) {
                 })
             }
         })
-        root.put("ink", JSONArray().apply {
-            ink.values.forEach { i ->
-                put(JSONObject().apply {
-                    put("pageKey", i.pageKey); put("updatedAt", i.updatedAt)
-                    put("strokes", JSONArray().apply {
-                        i.strokes.forEach { s ->
-                            put(JSONObject().apply {
-                                put("c", s.color); put("w", s.widthDp.toDouble())
-                                put("p", JSONArray().apply {
-                                    s.points.forEach { v -> put(Math.round(v * 10000.0) / 10000.0) }
-                                })
-                            })
-                        }
-                    })
-                })
-            }
-        })
+        root.put("ink", inkJson ?: inkToJson().also { inkJson = it })
         root.put("codePages", JSONArray().apply {
             codePages.values.forEach { c ->
                 put(JSONObject().put("code", c.code).put("bookId", c.bookId).put("page", c.page)
@@ -416,7 +454,7 @@ class Store(context: Context) {
         })
         root.put("settings", JSONObject().apply {
             put("updatedAt", settingsUpdatedAt)
-            put("values", settings)
+            put("values", JSONObject(settings.toString())) // 裏で書き出す間に変わっても影響しないよう写す
         })
         return root
     }
@@ -471,6 +509,7 @@ class Store(context: Context) {
                     strokes += Stroke(s.optInt("c"), s.optDouble("w", 3.0).toFloat(), pts)
                 }
                 ink[key] = Ink(key, strokes, at)
+                inkJson = null
                 changed += "ink"
             }
         }

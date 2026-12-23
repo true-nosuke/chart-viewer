@@ -2,22 +2,29 @@
  * 進捗ボタン（ページ内オーバーレイ）
  *
  * sviewer.jp の全フレームに document-start で注入される。
- * - アプリ側で「進捗ボタンを置く」モードにして紙面をタップすると、その位置にボタン（ピン）を作る。
- *   位置は「タップした要素（ページ画像・canvas 等）に対する相対座標」で持つので、ズーム・スクロールに追従する。
+ * - 紙面の問題アイコンを押すと位置をアプリに伝え、アプリがその問題のボタン（ピン）を作る。
+ *   位置は「紙面（ページ画像・canvas 等）に対する相対座標」で持つので、ズーム・スクロールに追従する。
  * - ボタンを押すと ⭕🔺❌ のツールチップを出し、選ぶと日付と絵文字をボタンに表示する。
  * - 記録は「教材名|番号|小問」単位。紙面でも問題個別ページでも、同じ番号なら同じ記録を表示する。
+ *
+ * 重くしないための決まり:
+ * - 要素探し（refreshAnchors / scanCodes）は、ページの中身が変わったときだけ行う。毎フレームはしない。
+ * - 毎フレームの処理（frame）は、今のページに出ている記録だけを対象にし、位置の読み取り→書き込みの順にまとめる。
+ * - 紙面が動いていない間は確認の間隔をあけ、裏のタブでは止める（アプリから {t:'active'} で知らせる）。
+ *
  * 失敗しても公式の表示・操作には影響しないよう、すべて try/catch とフォールバックで包む。
  */
 (function () {
   if (window.__cvProgress) return;
   window.__cvProgress = true;
 
-  var S = { pins: [], rec: {}, subs: {}, pinMode: false, today: '' };
+  var S = { pins: [], rec: {}, subs: {}, today: '' };
   var vnodes = {};         // code -> { el, target }（ページ内リンクから見つけた問題。保存はしない）
   var CODE_RE = /\d{2}MH[A-Za-z]+\d*[A-Za-z]\d{3}/;
-  var nodes = {};          // pinId -> { el, pin, anchor, at }
+  var nodes = {};          // pinId -> { el, pin, anchor, w, h, tf, disp }
   var layer = null, tip = null, tipFor = null;
-  var down = null, lastPlace = 0;
+  var active = true;       // このタブが表示されているか
+  var lastState = '';      // 直前に受け取った状態（同じなら作り直さない）
   var lastTapNote = 'まだ押していない';
 
   var CSS =
@@ -37,9 +44,7 @@
     '#cv-layer .cv-tip button{font-size:26px;line-height:1;border:0;background:#f1f4fa;border-radius:10px;' +
     'padding:8px 10px;color:#223}' +
     '#cv-layer .cv-tip button.cv-s{font-size:16px;padding:10px 10px}' +
-    '#cv-layer .cv-hist{font:12px sans-serif;color:#445;padding:0 4px 2px}' +
-    '#cv-layer .cv-flash{position:fixed;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;' +
-    'border:3px solid #1E4FA3;pointer-events:none}';
+    '#cv-layer .cv-hist{font:12px sans-serif;color:#445;padding:0 4px 2px}';
 
   // ---------------- 通信 ----------------
 
@@ -50,11 +55,13 @@
     var m;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.t === 'state') {
-      S.pins = m.pins || []; S.rec = m.records || {}; S.subs = m.subs || {};
-      S.pinMode = !!m.pinMode; S.today = m.today || '';
+      if (ev.data === lastState) return;
+      lastState = ev.data;
+      S.pins = m.pins || []; S.rec = m.records || {}; S.subs = m.subs || {}; S.today = m.today || '';
       rebuild();
-    } else if (m.t === 'mode') {
-      S.pinMode = !!m.pinMode;
+    } else if (m.t === 'active') {
+      active = !!m.on;
+      if (active) { markDirty(); wake(); } else closeTip();
     } else if (m.t === 'diag') {
       var d; try { d = diag(); } catch (e) { d = { error: String(e) }; }
       send({ t: 'diag', data: d });
@@ -106,11 +113,6 @@
     return d;
   }
 
-  function isMedia(e) {
-    var t = e.tagName;
-    return t === 'IMG' || t === 'CANVAS' || t === 'svg' || t === 'SVG' || t === 'VIDEO' || !!bgOf(e, true);
-  }
-
   /**
    * その点に重なっている一番大きい画像・canvas（＝紙面）。
    * 紙面の画像は pointer-events:none のことがあり elementsFromPoint に出てこないので、位置の重なりで探す。
@@ -131,47 +133,43 @@
     return best;
   }
 
-  function anchorAt(x, y) {
-    var els = document.elementsFromPoint(x, y) || [];
-    var i, e;
-    var big = largestMediaAt(x, y, null);
-    if (big) return big;
-    for (i = 0; i < els.length; i++) {
-      e = els[i];
-      if (e === document.documentElement || e === document.body) continue;
-      if (e.closest && e.closest('#cv-layer')) continue;
-      return e;
+  /**
+   * 全部の記録について、紐づく紙面の要素を探し直す。
+   * 画像のアドレスの一覧は1回だけ作って使い回す（記録の数だけページ全体を探さない）。
+   */
+  function refreshAnchors() {
+    var key = pageKey(), bySrc = {}, lists = {};
+    function listOf(tag) { return lists[tag] || (lists[tag] = document.getElementsByTagName(tag)); }
+    function srcMap(tag) {
+      if (bySrc[tag]) return bySrc[tag];
+      var m = bySrc[tag] = Object.create(null), list = listOf(tag), computed = list.length < 400;
+      for (var i = 0; i < list.length; i++) {
+        var sp = srcPath(mediaSrc(list[i], computed));
+        if (sp && !m[sp]) m[sp] = list[i];
+      }
+      return m;
     }
-    return document.documentElement;
+    for (var k in nodes) nodes[k].anchor = findAnchor(nodes[k].pin, key, listOf, srcMap);
   }
 
-  function findAnchor(p) {
-    var d = p.anchor || {};
-    var list = document.getElementsByTagName(d.tag || 'div');
-    var i, e;
+  function findAnchor(p, key, listOf, srcMap) {
+    var d = p.anchor || {}, tag = d.tag || 'div';
     if (d.src) {
-      var computed = list.length < 400;
-      for (i = 0; i < list.length; i++) {
-        e = list[i];
-        if (srcPath(mediaSrc(e, computed)) === d.src) return e;
-      }
       // 画像のアドレスが変わる紙面（解像度違いなど）でも、同じページなら同じ順番の要素を使う
-      if (p.page === pageKey() && list[d.idx]) return list[d.idx];
-      return null;
+      return srcMap(tag)[d.src] || (p.page === key && listOf(tag)[d.idx]) || null;
     }
     if (d.attr) {
       var c = document.querySelectorAll('[' + d.attr + ']');
-      for (i = 0; i < c.length; i++) {
+      for (var i = 0; i < c.length; i++) {
         if (c[i].getAttribute(d.attr) === d.val) {
-          if (c[i].tagName.toLowerCase() === d.tag) return c[i];
-          var inner = c[i].getElementsByTagName(d.tag);
+          if (c[i].tagName.toLowerCase() === tag) return c[i];
+          var inner = c[i].getElementsByTagName(tag);
           if (inner.length) return inner[0];
         }
       }
       return null;
     }
-    if (p.page !== pageKey()) return null;
-    return list[d.idx] || null;
+    return p.page === key ? listOf(tag)[d.idx] || null : null;
   }
 
   // ---------------- 描画 ----------------
@@ -189,95 +187,160 @@
     layer.appendChild(st);
     root.appendChild(layer);
     for (var k in nodes) layer.appendChild(nodes[k].el);
+    for (var c in vnodes) layer.appendChild(vnodes[c].el);
     return layer;
   }
 
   // チップ（小問ごとのボタン）の記録ID と表示名はアプリ側が決めて渡す
   function chipsOf(p) { return p.chips && p.chips.length ? p.chips : []; }
 
+  function newNode() {
+    var el = document.createElement('div');
+    el.className = 'cv-pin cv-col';
+    el.style.display = 'none';
+    layer.appendChild(el);
+    return { el: el, anchor: null, w: 0, h: 0, tf: '', disp: 'none', sig: '' };
+  }
+
+  /** ボタンの中身を作る。前と同じ内容なら何もしない */
+  function fillChips(n, pinId, chips) {
+    var sig = JSON.stringify(chips.map(function (ch) { return [ch.id, ch.label, (S.rec[ch.id] || [])[0]]; }));
+    if (sig === n.sig) return;
+    n.sig = sig; n.w = 0;
+    n.el.textContent = '';
+    chips.forEach(function (ch) {
+      var e = (S.rec[ch.id] || [])[0];
+      var c = document.createElement('span');
+      c.className = 'cv-chip';
+      c.dataset.act = 'chip'; c.dataset.pin = pinId; c.dataset.rid = ch.id; c.dataset.label = ch.label;
+      c.appendChild(document.createTextNode((ch.label ? ch.label + ' ' : '') + (e ? e.m : '＋')));
+      if (e) {
+        var d = document.createElement('span');
+        d.className = 'cv-d'; d.textContent = e.d;
+        c.appendChild(d);
+      }
+      n.el.appendChild(c);
+    });
+  }
+
   function rebuild() {
     if (!ensureLayer()) return;
     var keep = {};
     S.pins.forEach(function (p) {
       keep[p.id] = 1;
-      var n = nodes[p.id];
-      if (!n) {
-        n = nodes[p.id] = { el: document.createElement('div'), anchor: null, at: 0 };
-        n.el.className = 'cv-pin';
-        n.el.style.display = 'none';
-        layer.appendChild(n.el);
-      }
-      n.pin = p; n.at = 0;
+      var n = nodes[p.id] || (nodes[p.id] = newNode());
+      n.pin = p;
       var al = p.anchor && p.anchor.align;
-      n.el.className = 'cv-pin' + (al === 'below' || al === 'right' ? ' cv-col' : '');
-      n.el.textContent = '';
-      chipsOf(p).forEach(function (ch) {
-        var e = (S.rec[ch.id] || [])[0];
-        var c = document.createElement('span');
-        c.className = 'cv-chip';
-        c.dataset.act = 'chip'; c.dataset.pin = p.id; c.dataset.rid = ch.id; c.dataset.label = ch.label;
-        c.appendChild(document.createTextNode((ch.label ? ch.label + ' ' : '') + (e ? e.m : '＋')));
-        if (e) {
-          var d = document.createElement('span');
-          d.className = 'cv-d'; d.textContent = e.d;
-          c.appendChild(d);
-        }
-        n.el.appendChild(c);
-      });
+      n.el.classList.toggle('cv-col', al === 'below' || al === 'right');
+      fillChips(n, p.id, chipsOf(p));
     });
     Object.keys(nodes).forEach(function (k) {
       if (!keep[k]) { nodes[k].el.remove(); delete nodes[k]; }
     });
     Object.keys(vnodes).forEach(function (c) { fillVirtual(vnodes[c], c); });
     closeTip();
+    markDirty();
+    wake();
   }
 
-  function tick() {
-    try {
-      var now = Date.now();
-      for (var k in nodes) {
-        var n = nodes[k];
-        if (n === (drag && drag.n)) continue; // 動かしている最中は指に追従させる
-        if (!n.anchor || !n.anchor.isConnected || now - n.at > 1000) {
-          n.anchor = findAnchor(n.pin); n.at = now;
-        }
-        var show = false, a = n.anchor;
-        if (a) {
-          var r = a.getBoundingClientRect();
-          if (r.width > 20 && r.height > 20) {
-            var x = r.left + n.pin.x * r.width, y = r.top + n.pin.y * r.height;
-            if (x > -60 && y > -30 && x < innerWidth + 400 && y < innerHeight + 10) {
-              var al = n.pin.anchor && n.pin.anchor.align, tx, ty;
-              if (al === 'below') {
-                // 問題アイコンの真下に、中央をそろえて置く
-                tx = x - n.el.offsetWidth / 2; ty = y + 2;
-              } else if (al === 'right') {
-                // 以前の版で覚えたボタン（アイコンの左端・縦中央）も、アイコンの下に出す
-                tx = x + 12 - n.el.offsetWidth / 2; ty = y + 14;
-              } else {
-                tx = x; ty = y - n.el.offsetHeight / 2;
-              }
-              n.el.style.transform = 'translate(' + Math.round(tx) + 'px,' + Math.round(ty) + 'px)';
-              show = true;
-            }
+  function setDisp(n, disp) {
+    if (n.disp !== disp) { n.disp = disp; n.el.style.display = disp; }
+  }
+
+  /** 1コマ分の位置合わせ。動いた記録があれば true */
+  function place() {
+    var jobs = [], rects = [], els = [], moved = false, k, n, i;
+    function rectOf(el) { // 同じ紙面の位置は1回だけ読む
+      var j = els.indexOf(el);
+      if (j < 0) { j = els.length; els.push(el); rects.push(el.getBoundingClientRect()); }
+      return rects[j];
+    }
+    // --- 読み取り ---
+    for (k in nodes) {
+      n = nodes[k];
+      if (drag && drag.n === n) continue; // 動かしている最中は指に追従させる
+      var a = n.anchor, job = null;
+      if (a && a.isConnected) {
+        var r = rectOf(a);
+        if (r.width > 20 && r.height > 20) {
+          var x = r.left + n.pin.x * r.width, y = r.top + n.pin.y * r.height;
+          if (x > -60 && y > -30 && x < innerWidth + 400 && y < innerHeight + 10) {
+            job = { n: n, x: x, y: y, al: n.pin.anchor && n.pin.anchor.align };
           }
         }
-        var disp = show ? 'flex' : 'none';
-        if (n.el.style.display !== disp) n.el.style.display = disp;
       }
-      for (var c in vnodes) {
-        var v = vnodes[c], tr = v.target.isConnected ? v.target.getBoundingClientRect() : null;
-        var vis = tr && tr.width > 0 && tr.bottom > 0 && tr.top < innerHeight;
-        if (vis) {
-          v.el.style.transform = 'translate(' + Math.round(tr.left + tr.width / 2 - v.el.offsetWidth / 2) + 'px,' +
-            Math.round(tr.bottom + 2) + 'px)';
-        }
-        var vd = vis ? 'flex' : 'none';
-        if (v.el.style.display !== vd) v.el.style.display = vd;
+      if (job) jobs.push(job); else setDisp(n, 'none');
+    }
+    for (k in vnodes) {
+      n = vnodes[k];
+      var tr = n.target.isConnected ? n.target.getBoundingClientRect() : null;
+      if (tr && tr.width > 0 && tr.bottom > 0 && tr.top < innerHeight) {
+        jobs.push({ n: n, x: tr.left + tr.width / 2, y: tr.bottom, al: 'below' });
+      } else setDisp(n, 'none');
+    }
+    // --- ボタンの大きさは中身が変わったときだけ測る ---
+    var measure = jobs.filter(function (j) { return !j.n.w; });
+    measure.forEach(function (j) { setDisp(j.n, 'flex'); });
+    measure.forEach(function (j) { j.n.w = j.n.el.offsetWidth; j.n.h = j.n.el.offsetHeight; });
+    // --- 書き込み（変わったものだけ） ---
+    for (i = 0; i < jobs.length; i++) {
+      var q = jobs[i], tx, ty;
+      n = q.n;
+      if (q.al === 'below') {
+        // 問題アイコンの真下に、中央をそろえて置く
+        tx = q.x - n.w / 2; ty = q.y + 2;
+      } else if (q.al === 'right') {
+        // 以前の版で覚えたボタン（アイコンの左端・縦中央）も、アイコンの下に出す
+        tx = q.x + 12 - n.w / 2; ty = q.y + 14;
+      } else {
+        tx = q.x; ty = q.y - n.h / 2;
       }
-      if (tip) positionTip();
-    } catch (e) {}
-    requestAnimationFrame(tick);
+      var tf = 'translate(' + Math.round(tx) + 'px,' + Math.round(ty) + 'px)';
+      if (tf !== n.tf) { n.tf = tf; n.el.style.transform = tf; moved = true; }
+      setDisp(n, 'flex');
+    }
+    if (tip) positionTip();
+    visible = jobs.length;
+    return moved;
+  }
+
+  // ---------------- いつ動かすか ----------------
+
+  var dirty = true, dirtyTimer = 0, lastRefresh = 0;
+  var frameId = 0, idleTimer = 0, awakeUntil = 0, visible = 0;
+
+  /** ページの中身が変わった。続けて変わってもまとめて1回だけ探し直す */
+  function markDirty() {
+    dirty = true;
+    if (!active || dirtyTimer) return;
+    dirtyTimer = setTimeout(function () {
+      dirtyTimer = 0;
+      if (dirty && active) refresh();
+    }, Math.max(0, 150 - (Date.now() - lastRefresh)));
+  }
+
+  function refresh() {
+    dirty = false; lastRefresh = Date.now();
+    try { refreshAnchors(); } catch (e) {}
+    wake();
+  }
+
+  /** しばらくの間、毎フレーム位置を合わせる（操作中・ページが動いている間） */
+  function wake() {
+    awakeUntil = Date.now() + 700;
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+    if (!frameId && active) frameId = requestAnimationFrame(frame);
+  }
+
+  function frame() {
+    frameId = 0;
+    if (!active) return;
+    var moved = false;
+    try { moved = place(); } catch (e) {}
+    if (moved || drag) awakeUntil = Date.now() + 700;
+    if (Date.now() < awakeUntil) frameId = requestAnimationFrame(frame);
+    // 止まっている間は 0.1 秒おきに見るだけ。記録が出ていないページでは、次に何か変わるまで止める
+    else if (visible) idleTimer = setTimeout(function () { idleTimer = 0; if (!frameId) frameId = requestAnimationFrame(frame); }, 100);
   }
 
   // ---------------- ツールチップ ----------------
@@ -361,7 +424,7 @@
     }
   }
 
-  // ---------------- 設置モード ----------------
+  // ---------------- 長押しで記録の位置を動かす ----------------
 
   function point(ev) {
     if (ev.changedTouches && ev.changedTouches.length) {
@@ -370,53 +433,6 @@
     if (typeof ev.clientX === 'number') return { x: ev.clientX, y: ev.clientY };
     return null;
   }
-
-  function flash(x, y) {
-    if (!ensureLayer()) return;
-    var f = document.createElement('div');
-    f.className = 'cv-flash';
-    f.style.left = x + 'px'; f.style.top = y + 'px';
-    layer.appendChild(f);
-    setTimeout(function () { f.remove(); }, 600);
-  }
-
-  function placePin(x, y) {
-    lastPlace = Date.now();
-    var el = anchorAt(x, y);
-    var r = el.getBoundingClientRect();
-    flash(x, y);
-    send({
-      t: 'pinAt', url: cleanUrl(), page: pageKey(), anchor: describe(el),
-      x: (x - r.left) / Math.max(1, r.width), y: (y - r.top) / Math.max(1, r.height)
-    });
-  }
-
-  function block(ev) {
-    ev.stopImmediatePropagation();
-    if (ev.cancelable) ev.preventDefault();
-  }
-
-  function handlePinMode(ev, type) {
-    if (type === 'pointerdown') {
-      var p0 = point(ev);
-      if (p0) down = { x: p0.x, y: p0.y, t: Date.now() };
-      return;
-    }
-    if (type === 'pointerup') {
-      var p1 = point(ev);
-      if (down && p1 && Math.abs(p1.x - down.x) + Math.abs(p1.y - down.y) < 12 && Date.now() - down.t < 700) {
-        block(ev);
-        placePin(p1.x, p1.y);
-      }
-      down = null;
-      return;
-    }
-    // 設置タップに続く touchend / mouse / click はページへ渡さない（ページ送り等の誤作動防止）
-    if (Date.now() - lastPlace < 800) block(ev);
-  }
-
-  // ページ側より先に受け取るため、document-start で window の capture に登録する
-  // ---------------- 長押しで記録の位置を動かす ----------------
 
   var drag = null, press = null, suppressClickUntil = 0;
 
@@ -435,7 +451,7 @@
   }
 
   function moveDrag(p) {
-    drag.n.el.style.transform = 'translate(' + Math.round(p.x - drag.dx) + 'px,' + Math.round(p.y - drag.dy) + 'px)';
+    drag.n.el.style.transform = drag.n.tf = 'translate(' + Math.round(p.x - drag.dx) + 'px,' + Math.round(p.y - drag.dy) + 'px)';
   }
 
   /** 置いた位置を「紙面に対する、記録の上端中央」に直して保存する（以後はアイコンの下と同じ置き方） */
@@ -452,6 +468,8 @@
     n.pin.anchor = n.pin.anchor || {};
     n.pin.anchor.align = 'below';
     n.el.classList.add('cv-col');
+    n.w = 0;
+    wake();
     send({ t: 'pinMove', pinId: n.pin.id, x: x, y: y });
   }
 
@@ -459,6 +477,7 @@
     try {
       var p = point(ev);
       if (!p) return;
+      if (ev.buttons || ev.pointerType === 'touch') wake(); // 指で紙面を動かしている
       if (drag) { moveDrag(p); ev.stopImmediatePropagation(); if (ev.cancelable) ev.preventDefault(); return; }
       if (press && Math.abs(p.x - press.x) + Math.abs(p.y - press.y) > 10) { clearTimeout(press.timer); press = null; }
     } catch (e) {}
@@ -471,11 +490,13 @@
     if (drag) endDrag();
   }, true);
 
+  // ページ側より先に受け取るため、document-start で window の capture に登録する
   ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']
     .forEach(function (type) {
       window.addEventListener(type, function (ev) {
         try {
           var t = ev.target;
+          wake();
           if (drag && (type === 'pointerup' || type === 'touchend' || type === 'mouseup')) {
             ev.stopImmediatePropagation();
             if (type === 'pointerup' || !('PointerEvent' in window)) { endDrag(); suppressClickUntil = Date.now() + 600; }
@@ -500,7 +521,6 @@
             }
             return;
           }
-          if (S.pinMode) { handlePinMode(ev, type); return; }
           if (type === 'pointerdown') {
             if (tip) closeTip();
             // 公式は押した瞬間にスライドを開くことがあるので、指を離すのを待たずに位置を送る
@@ -520,19 +540,10 @@
   }
 
   function fillVirtual(v, code) {
-    v.el.textContent = '';
-    subsFor(code).forEach(function (sub) {
-      var e = (S.rec[code + sub] || [])[0];
-      var c = document.createElement('span');
-      c.className = 'cv-chip';
-      c.dataset.act = 'chip'; c.dataset.pin = 'v:' + code; c.dataset.rid = code + sub; c.dataset.label = sub;
-      c.appendChild(document.createTextNode((sub ? sub + ' ' : '') + (e ? e.m : '＋')));
-      if (e) { var d = document.createElement('span'); d.className = 'cv-d'; d.textContent = e.d; c.appendChild(d); }
-      v.el.appendChild(c);
-    });
+    fillChips(v, 'v:' + code, subsFor(code).map(function (sub) { return { id: code + sub, label: sub }; }));
   }
 
-  /** ページ内のリンク・属性に問題コードがあれば、その要素の左に記録を出す（保存済みのボタンがある問題は除く） */
+  /** ページ内のリンク・属性に問題コードがあれば、その要素の下に記録を出す（保存済みのボタンがある問題は除く） */
   function scanCodes() {
     if (!ensureLayer()) return;
     var pinned = {};
@@ -548,10 +559,9 @@
       found[m[0]] = 1;
       var v = vnodes[m[0]];
       if (!v) {
-        v = vnodes[m[0]] = { el: document.createElement('div'), target: e };
-        v.el.className = 'cv-pin cv-col'; v.el.style.display = 'none';
-        layer.appendChild(v.el);
+        v = vnodes[m[0]] = newNode();
         fillVirtual(v, m[0]);
+        wake();
       }
       v.target = e;
     }
@@ -562,8 +572,7 @@
 
   /**
    * ページを押したとき、押した位置をアプリに伝える。直後にスライドが開いたら、その問題のボタンとして覚える。
-   * 問題アイコンは canvas に描かれているので、押した点そのものを「紙面（canvas）に対する位置」で送る。
-   * 記録はその点の少し左に、右端をそろえて出す。
+   * 紙面に対する相対位置で送り、記録はアイコンの真下に出す。
    */
   function reportTapAt(ev, x, y) {
     var t = ev.target;
@@ -617,14 +626,30 @@
       b.onmessage = onMessage;
       ensureLayer();
       send({ t: 'hello', url: cleanUrl() });
-      requestAnimationFrame(tick);
       window.addEventListener('load', function () { send({ t: 'hello', url: cleanUrl() }); });
+      ['scroll', 'resize', 'wheel', 'touchmove'].forEach(function (type) {
+        window.addEventListener(type, wake, { capture: true, passive: true });
+      });
+      var scanDirty = true, lastScan = 0;
+      // 画像の差し替え・要素の追加削除だけを見る（自分が出した記録の変化は無視）
+      new MutationObserver(function (list) {
+        for (var i = 0; i < list.length; i++) {
+          var t = list[i].target;
+          if (layer && (t === layer || layer.contains(t))) continue;
+          scanDirty = true; markDirty(); wake();
+          return;
+        }
+      }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src', 'href'] });
       var lastHref = location.href;
       setInterval(function () {
-        if (location.href !== lastHref) { lastHref = location.href; send({ t: 'hello', url: cleanUrl() }); }
-        if (layer && !layer.isConnected) { layer = null; ensureLayer(); for (var c in vnodes) layer.appendChild(vnodes[c].el); }
-        scanCodes();
+        if (!active) return;
+        if (location.href !== lastHref) { lastHref = location.href; scanDirty = true; markDirty(); }
+        if (layer && !layer.isConnected) { layer = null; ensureLayer(); markDirty(); }
+        var now = Date.now();
+        // 見落としに備え、変化がなくても 5 秒に1回は探し直す
+        if (scanDirty || now - lastScan > 5000) { scanDirty = false; lastScan = now; scanCodes(); markDirty(); }
       }, 1000);
+      markDirty();
     } catch (e) {}
   }
 

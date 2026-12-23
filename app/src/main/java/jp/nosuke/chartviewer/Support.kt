@@ -84,10 +84,6 @@ class AppPrefs(context: Context) {
     fun lastLetter(bookId: String): String? = sp.getString("lastLetter_$bookId", null)
     fun setLastLetter(bookId: String, l: String) = sp.edit().putString("lastLetter_$bookId", l).apply()
 
-    var lastPinCode: String
-        get() = sp.getString("lastPinCode", "") ?: ""
-        set(v) = sp.edit().putString("lastPinCode", v).apply()
-
     var lastSubCount: Int
         get() = sp.getInt("lastSubCount", 0)
         set(v) = sp.edit().putInt("lastSubCount", v).apply()
